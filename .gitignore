@@ -4,3 +4,5 @@ venv/
 test_output.wav
 __pycache__/
 .env
+profile.json
+*.task
