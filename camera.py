@@ -330,28 +330,29 @@ class PinchGesture:
     While grabbing, update() also returns how far the hand moved (image
     heights, + = down) since the last frame."""
 
-    def __init__(self, close_t=0.18, open_t=0.40, hold_s=0.5,
-                 tap_max_s=0.4, double_window_s=0.7, min_s=0.1):
+    def __init__(self, close_t=0.25, open_t=0.40, hold_s=0.6,
+                 double_window_s=0.6, min_s=0.12):
         self.close_t, self.open_t = close_t, open_t
-        self.hold_s, self.tap_max_s = hold_s, tap_max_s
-        self.double_window_s = double_window_s
+        self.hold_s = hold_s                    # shorter = tap, longer = grab
+        self.double_window_s = double_window_s  # gap allowed before the 2nd pinch starts
         self.min_s = min_s
         self.pinched = False
         self.grabbing = False
         self._pinched_at = 0.0
-        self._last_tap: Optional[float] = None
+        self._last_tap: Optional[float] = None  # when a tap ended, waiting to see if a 2nd follows
+        self._second = False                    # this pinch began soon after a tap
         self._last_y: Optional[float] = None
 
     def update(self, ratio: Optional[float], y: float, t: float) -> tuple[Optional[str], float]:
         if ratio is None:  # no hand in view
-            self.pinched = False
+            self.pinched = self._second = False
             self._last_tap = None
             if self.grabbing:
                 self.grabbing = False
                 return "release", 0.0
             return None, 0.0
 
-        # One quick pinch and no second one in time: it's a single tap.
+        # A tap and no second pinch started in time: it was a single tap.
         if (self._last_tap is not None and not self.pinched
                 and t - self._last_tap > self.double_window_s):
             self._last_tap = None
@@ -362,23 +363,22 @@ class PinchGesture:
                 self.pinched = True
                 self._pinched_at = t
                 self._last_y = y
+                self._second = self._last_tap is not None
             return None, 0.0
 
         if ratio >= self.open_t:  # fingers opened
             self.pinched = False
             if self.grabbing:
                 self.grabbing = False
+                self._second = False
                 return "release", 0.0
-            held = t - self._pinched_at
-            if held < self.min_s:
-                return None, 0.0  # flicker, not a real pinch
-            if held > self.tap_max_s:
-                self._last_tap = None
-                return None, 0.0
-            if self._last_tap is not None and t - self._last_tap <= self.double_window_s:
+            if t - self._pinched_at < self.min_s:
+                return None, 0.0  # tracking flicker, not a real pinch
+            if self._second:
+                self._second = False
                 self._last_tap = None
                 return "double", 0.0
-            self._last_tap = t
+            self._last_tap = t  # any pinch shorter than a grab is a tap
             return None, 0.0
 
         # Still pinched.
@@ -386,6 +386,7 @@ class PinchGesture:
             if t - self._pinched_at >= self.hold_s:
                 self.grabbing = True
                 self._last_tap = None
+                self._second = False
                 self._last_y = y
                 return "grab", 0.0
             return None, 0.0
@@ -424,6 +425,7 @@ class CameraInput:
         self._smoothing_used = None
         self._scroll_acc = 0.0     # fractional notches waiting to be scrolled
         self.pinch = PinchGesture(config.PINCH_CLOSED, config.PINCH_OPEN, config.PINCH_HOLD_S,
+                                  double_window_s=config.PINCH_DOUBLE_GAP_S,
                                   min_s=config.PINCH_MIN_S)
         self._hand_scroll_acc = 0.0
         self.hand_pointing = False        # one finger up: hand drives the pointer
@@ -431,6 +433,9 @@ class CameraInput:
         self._finger_filters = None
         self._screen = (1, 1)
         self._hand_cal = None      # corner calibration in progress: {"i", "points", "cal"}
+        if (config.HAND_CALIBRATE_EVERY_START and self.profile.camera_pointer == "off"
+                and self.profile.hand_gestures):
+            self.controller.hand_calibration_requested = True
         self._finger_prev = None   # last filtered fingertip (x, y, t), trackpad mode
         self._ptr = None           # where the trackpad mode put the pointer
         self._history = collections.deque(maxlen=30)  # recent (t, x, y) pointer positions

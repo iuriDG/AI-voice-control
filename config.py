@@ -73,8 +73,10 @@ HAND_MODEL_PATH = "hand_landmarker.task"
 HAND_DEBUG = True                  # print pinch measurements (for tuning)
 PINCH_CLOSED = 0.25                # fingertip gap / hand size that counts as pinched (lower = stricter)
 PINCH_OPEN = 0.40                  # ...and as open again (hysteresis)
-PINCH_HOLD_S = 0.5                 # hold this long to grab (lock pointer + scroll)
-PINCH_MIN_S = 0.1                  # shorter "pinches" are tracking flicker, ignored
+PINCH_HOLD_S = 0.6                 # hold this long to grab (scroll); any shorter pinch is a click
+PINCH_MIN_S = 0.12                 # shorter "pinches" are tracking flicker, ignored
+PINCH_DOUBLE_GAP_S = 0.6           # 2nd pinch must start within this of the 1st ending
+HAND_CALIBRATE_EVERY_START = True  # the camera angle changes when the lid moves
 HAND_SCROLL_GAIN = 40              # lines scrolled for a hand move of the full camera height (lower = slower)
 # One finger up (index only) = the pointer follows the fingertip. This part
 # of the camera image (left, top, right, bottom, 0..1) maps to the whole

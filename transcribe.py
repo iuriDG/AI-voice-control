@@ -35,11 +35,28 @@ def transcribe(audio, language="en", translate=False, hint=None):
         task="translate" if translate else "transcribe",
         initial_prompt=(hint if hint is not None
                         else config.WHISPER_HINT if english else None),
+        vad_filter=True,                   # skip audio that isn't speech at all
+        condition_on_previous_text=False,  # stops "Zoom in. Zoom in. Zoom in..." loops
     )
     text = " ".join(segment.text.strip() for segment in segments).strip()
     if is_hint_echo(text, hint if hint is not None else config.WHISPER_HINT):
         text = ""  # unclear audio: Whisper just repeated its hint
+    elif is_repeat_loop(text):
+        text = ""  # the same sentence 3+ times: Whisper looping on noise
     return text, (info.language or language)
+
+
+def is_repeat_loop(text: str, times: int = 3) -> bool:
+    """Whisper's other noise glitch: one sentence repeated over and over.
+    (Twice can be a real repeat, handled by commands.drop_repeats.)"""
+    said = [p.strip(" .!?,").lower() for p in text.replace("!", ".").replace("?", ".").split(".")]
+    said = [s for s in said if s]
+    run = 1
+    for a, b in zip(said, said[1:]):
+        run = run + 1 if a == b else 1
+        if run >= times:
+            return True
+    return False
 
 
 def is_hint_echo(text: str, hint: str) -> bool:

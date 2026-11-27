@@ -240,6 +240,13 @@ class HintEchoTests(unittest.TestCase):
         self.assertFalse(t.is_hint_echo("Double click.", hint))        # one command: real
         self.assertFalse(t.is_hint_echo("Scroll down. Click.", hint))  # not in hint order
 
+    def test_repeat_loop_detected(self):
+        import importlib
+        t = importlib.import_module("transcribe")
+        self.assertTrue(t.is_repeat_loop("Zoom in. Zoom in. Zoom in. Zoom in. Zoom in."))
+        self.assertFalse(t.is_repeat_loop("Open Chrome. Open Chrome."))  # twice is allowed
+        self.assertFalse(t.is_repeat_loop("Scroll down. Scroll down. Click."))
+
 
 class FingerPointerTests(unittest.TestCase):
     def test_one_finger(self):
@@ -346,6 +353,18 @@ class PinchTests(unittest.TestCase):
                                   (0.5, 1.0, 0.5),                     # still waiting
                                   (1.0, 1.0, 0.5), (1.1, 1.0, 0.5)])
         self.assertEqual([e for e, _ in out], [None, None, None, "tap", None])
+
+    def test_slow_natural_double_pinch(self):
+        # Pinches of ~0.45 s with a 0.3 s gap (what the camera log showed).
+        g = PinchGesture()
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.45, 1.0, 0.5),
+                                  (0.75, 0.1, 0.5), (1.2, 1.0, 0.5)])
+        self.assertEqual([e for e, _ in out], [None, None, None, "double"])
+
+    def test_longer_pinch_is_still_a_click(self):
+        g = PinchGesture()
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.45, 1.0, 0.5), (1.2, 1.0, 0.5)])
+        self.assertEqual([e for e, _ in out], [None, None, "tap"])
 
     def test_double_pinch_is_not_also_a_tap(self):
         g = PinchGesture()
