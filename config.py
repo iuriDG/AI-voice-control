@@ -50,14 +50,61 @@ SCAN_MAX_CYCLES = 3                # stop scanning after 3 rounds with no choice
 
 # --- Camera ---
 CAMERA_INDEX = 0
+CAMERA_SIZE = (640, 480)           # tracking doesn't need more; smaller = smoother
 FACE_MODEL_PATH = "face_landmarker.task"
-CALIBRATION_FRAMES = 20            # ~0.7 s of looking at the screen centre
+CALIBRATION_DELAY_S = 3.0          # countdown before measuring, to get into position
+CALIBRATION_S = 2.0                # then look at the screen centre and hold still this long
+CALIBRATION_STILL = 0.04           # moving more than this restarts the measurement
 BLINK_CLOSED = 0.5                 # MediaPipe blink score that counts as closed
 BLINK_OPEN = 0.3                   # ...and as open again (hysteresis)
+# Eyes look partly closed to a laptop camera (it looks up at you, glasses...),
+# so the thresholds above are relative to *your* open eyes, learned live:
+# closed = your usual level + BLINK_CLOSED_ABOVE, open = usual + BLINK_OPEN_ABOVE.
+BLINK_CLOSED_ABOVE = 0.30
+BLINK_OPEN_ABOVE = 0.12
+LONG_BLINK_S = 2.0                 # eyes shut this long = freeze/unfreeze (looking down
+                                   # at your hands can look like closed eyes)
 # How far you move to reach the screen edge at cursor speed 5.
 HEAD_RANGE = (0.35, 0.25)          # nose offset, in eye-distance units
 EYE_RANGE = (0.15, 0.12)           # iris position within the eye
 DWELL_RADIUS_PX = 30
+# Hand gestures (thumb + index finger pinch)
+HAND_MODEL_PATH = "hand_landmarker.task"
+HAND_DEBUG = True                  # print pinch measurements (for tuning)
+PINCH_CLOSED = 0.25                # fingertip gap / hand size that counts as pinched (lower = stricter)
+PINCH_OPEN = 0.40                  # ...and as open again (hysteresis)
+PINCH_HOLD_S = 0.5                 # hold this long to grab (lock pointer + scroll)
+PINCH_MIN_S = 0.1                  # shorter "pinches" are tracking flicker, ignored
+HAND_SCROLL_GAIN = 40              # lines scrolled for a hand move of the full camera height (lower = slower)
+# One finger up (index only) = the pointer follows the fingertip. This part
+# of the camera image (left, top, right, bottom, 0..1) maps to the whole
+# screen, so you don't have to reach the edges of the picture.
+HAND_POINTER_BOX = (0.2, 0.15, 0.8, 0.7)
+HAND_POINTER_START_S = 0.15        # finger must be up this long before taking over
+# Trackpad-style finger pointer: moves by how far the finger moves, faster
+# movement = bigger jumps. Slow = precise (small icons), fast = cross the screen.
+# Lower the finger, move the hand back and raise it again to "lift the mouse".
+HAND_POINTER_RELATIVE = True       # used only until the hand is calibrated
+# Hand calibration ("calibrate hand"; runs by itself the first time): point at
+# a dot in each corner and hold still. Then pointing = absolute, like a laser.
+HAND_CAL_MARGIN = 0.06             # dots sit this far in from the screen edges
+HAND_CAL_SETTLE_S = 1.0            # time to move to the dot before measuring
+HAND_CAL_HOLD_S = 1.0              # hold still this long
+HAND_CAL_STILL = 0.03              # fingertip wobble allowed while holding (camera widths)
+HAND_GAIN_SLOW = 0.4               # screen widths per camera width, moving slowly
+HAND_GAIN_FAST = 2.5               # ...and moving fast
+HAND_SPEED_SLOW = 0.08             # camera widths per second counted as "slow"
+HAND_SPEED_FAST = 0.8              # ...and as "fast"
+HAND_JITTER = 0.002                # ignore fingertip moves smaller than this (camera widths)
+HAND_POINTER_REWIND_S = 0.25      # a pinch clicks where the pointer was this long before it
+HAND_POINTER_SETTLE_S = 0.4        # keep it still this long after the fingers open
+HAND_POINTER_STOP_S = 0.3          # ...and down this long before handing back
+HAND_SCROLL_NATURAL = True         # True: move the hand up to scroll down, like grabbing the page
+# Head scrolling ("scroll mode"): tilt down/up to scroll. Within the dead
+# zone nothing happens; speed grows until DEAD_ZONE + RANGE, then maxes out.
+HEAD_SCROLL_DEAD_ZONE = 0.06       # eye-distance units (small nods are ignored)
+HEAD_SCROLL_RANGE = 0.20
+HEAD_SCROLL_MAX_RATE = 8           # wheel notches per second at full tilt
 
 # --- Apps reachable by "open <name>" ---
 # Anything not listed here is found through Windows search instead.
@@ -112,7 +159,8 @@ WHISPER_COMPUTE_TYPE = "int8"      # fastest on CPU; use "float16" if you have a
 # than "W click").
 WHISPER_HINT = (
     "Click. Double click. Right click. Scroll down. Scroll up. Zoom in. "
-    "Zoom out. Open Word. Cursor slower. Show grid. Five. Rest mode. Undo."
+    "Zoom out. Open Word. Cursor slower. Show grid. Five. Rest mode. Undo. "
+    "Head. Hand. Both. Use my hand."
 )
 
 # --- Local AI (Ollama) ---
@@ -120,22 +168,21 @@ WHISPER_HINT = (
 # tasks, smaller = faster on modest laptops. e.g. "qwen2.5:7b", "llama3.1:8b",
 # "llama3.2:3b". Install with: ollama pull <model>
 OLLAMA_HOST = "http://localhost:11434"
-OLLAMA_MODEL = "qwen2.5:7b"
-OLLAMA_TIMEOUT_S = 60
+OLLAMA_MODEL = "qwen2.5:3b"       # fits in 8 GB next to Whisper and Kokoro
+OLLAMA_TIMEOUT_S = 180             # first request may wait for the model to load
+OLLAMA_KEEP_ALIVE = "30m"          # keep the model in memory between requests
+OLLAMA_CONTEXT = 2048              # tokens; the prompt is ~400, so this saves RAM
+OLLAMA_MAX_TOKENS = 128            # a command list never needs more
 AGENT_MAX_STEPS = 8                # tool rounds per request
 AGENT_STEP_DELAY_S = 0.8           # let apps react before the next step
 SYSTEM_PROMPT = (
     "You are a voice assistant that lets a person control their whole "
     "computer without using their hands. Some users can only speak. "
-    "When they ask you to do something on the computer, do it with the "
-    "run_command tool; use read_screen first when you need to know what "
-    "buttons are available, and after actions to check what happened. "
-    "Work step by step and keep going until the task is done. "
-    "Commands must use the exact English grammar from the tool description. "
-    "Reply in the same language the user spoke, in one or two short plain "
-    "sentences with no lists or markdown, because replies are read aloud. "
-    "If a request is unclear or could lose the user's work, ask a short "
-    "question instead of guessing."
+    "Turn each request into commands from the list below, in order. "
+    "Use read screen when you need to know which buttons are available. "
+    "Reply only with the commands, never with explanations: the user can "
+    "see what happens. If a request is unclear or could lose the user's "
+    "work, use ask with one short, friendly question instead of guessing."
 )
 
 # --- Text-to-speech ---

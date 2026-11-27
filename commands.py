@@ -74,8 +74,8 @@ sounds on|off | voice on|off
 rest mode | normal mode
 show grid | <1-9> (grid square) | click <button name> | move left|right|up|down [1-10]
 start dictation (then "stop dictation")
-camera on|off | head mode | eye mode | pointer off | freeze | unfreeze
-steadier | more responsive | dwell on|off | blink click|switch|off | recenter
+use my head|hand|both | camera on|off | head mode | eye mode | scroll mode | pointer off | freeze | unfreeze
+steadier | more responsive | dwell on|off | hands on|off | blink click|switch|off | recenter | calibrate hand
 show dashboard | hide dashboard | help | stop listening"""
 
 # Short commands eligible for fuzzy matching. Only argument-free ones, so a
@@ -90,6 +90,30 @@ _FUZZY_PHRASES = [
 ]
 FUZZY_CUTOFF = 0.75
 FUZZY_MAX_WORDS = 3
+
+
+def input_choice(text: str) -> Optional[str]:
+    """Answer to "head, hand, or both?" -> "head", "hand", "both" or None."""
+    said = normalize(text).split()
+    if len(said) > 5:
+        return None  # a long answer is usually Whisper inventing words: ask again
+    words = set(said)
+    head = bool(words & {"head", "face"})
+    hand = bool(words & {"hand", "hands", "finger", "fingers"})
+    if "both" in words or (head and hand):
+        return "both"
+    return "head" if head else "hand" if hand else None
+
+
+def drop_repeats(text: str) -> str:
+    """Whisper sometimes repeats a short command ("Open Chrome. Open Chrome.").
+    Collapse a sentence repeated straight after itself."""
+    sentences = [s for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s]
+    kept: list[str] = []
+    for s in sentences:
+        if not kept or normalize(s) != normalize(kept[-1]):
+            kept.append(s)
+    return " ".join(kept)
 
 
 def normalize(text: str) -> str:
@@ -196,6 +220,8 @@ _RULES = [
     (r"(head) (mode|control|pointer|tracking)", lambda m: Command("pointer_mode", "head")),
     (r"(eye|eyes) (mode|control|pointer|tracking)", lambda m: Command("pointer_mode", "eyes")),
     (r"pointer off|blinks only", lambda m: Command("pointer_mode", "off")),
+    (r"(scroll|scrolling) (mode|control)|head scroll(ing)?",
+     lambda m: Command("pointer_mode", "scroll")),
     (r"(freeze|pause|stop) (the )?(pointer|mouse|cursor)|freeze",
      lambda m: Command("freeze", "on")),
     (r"(unfreeze|resume)( the)?( pointer| mouse| cursor)?",
@@ -203,7 +229,11 @@ _RULES = [
     (r"(steadier|more steady|smoother|less shaky)", lambda m: Command("smoothing", "more")),
     (r"(more responsive|less smooth|less steady)", lambda m: Command("smoothing", "less")),
     (r"dwell( click| clicking)? (on|off)", lambda m: Command("dwell", m.group(2))),
+    (r"(hand|hands|hand gestures?|gestures?) (on|off)", lambda m: Command("hands", m.group(2))),
+    (r"(?:use|using|i'm using|i am using) (?:my )?(head|hand|hands|both)(?: mode)?",
+     lambda m: Command("input_mode", input_choice(m.group(1)))),
     (r"blink (click|switch|off)", lambda m: Command("blink", m.group(1))),
+    (r"(re)?calibrate (my |the )?(hand|finger|fingers)", lambda m: Command("calibrate_hand")),
     (r"(recenter|re center|calibrate|center (the )?pointer)", lambda m: Command("recenter")),
 
     (r"(rest mode|tired mode|i'm tired|im tired|i am tired)",
@@ -269,3 +299,43 @@ def parse(raw: str, custom_phrases: Optional[dict] = None,
         if close:
             return _match_grammar(close[0])
     return None
+
+
+# ---- several commands in one breath ---------------------------------------
+# "open safari and zoom in", "scroll down twice then press enter" are run
+# straight away instead of waiting for the AI. Only if *every* part is a
+# known command; anything else ("click save and exit") goes to the AI.
+
+_STEP_SPLIT = re.compile(r"\s*(?:,?\s*\band then\b|,?\s*\bthen\b|,?\s*\band\b|,)\s*", re.IGNORECASE)
+_REPEAT = re.compile(r"^(.+?)\s+(?:(twice)|(\w+)\s+times)$")
+MAX_STEPS = 10
+
+
+def parse_steps(raw: str, custom_phrases: Optional[dict] = None) -> Optional[list[Command]]:
+    """Return the commands for a chain of known commands, or None."""
+    if not raw or not raw.strip():
+        return None
+    parts = [p for p in _STEP_SPLIT.split(raw.strip()) if p.strip()]
+    steps: list[Command] = []
+    for i, part in enumerate(parts):
+        if _TYPE_RE.match(part):
+            # Everything after "type" is the text, even if it contains "and".
+            # But "type hi and press enter" is ambiguous: let the AI decide.
+            if i < len(parts) - 1 and parse(parts[-1], fuzzy=False) is not None:
+                return None
+            text = re.split(r"\btype\s+", raw, maxsplit=1, flags=re.IGNORECASE)[-1]
+            steps.append(Command("type_text", text.strip().rstrip(".")))
+            break
+        count = 1
+        m = _REPEAT.match(normalize(part))
+        if m:
+            count = 2 if m.group(2) else (_amount(m.group(3)) or 0)
+            part = m.group(1) if count else part
+            count = count or 1
+        cmd = parse(part, custom_phrases=custom_phrases, fuzzy=False)
+        if cmd is None:
+            return None
+        steps.extend([cmd] * count)
+    if len(steps) < 2 or len(steps) > MAX_STEPS:
+        return None
+    return steps

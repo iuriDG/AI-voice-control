@@ -12,7 +12,7 @@ from typing import Callable, Optional
 
 import config
 from actions import Controller, Feedback
-from commands import Command, normalize, parse
+from commands import Command, drop_repeats, normalize, parse, parse_steps
 
 STOP_DICTATION = {"stop dictation", "end dictation", "stop typing", "dictation off",
                   "finish dictation"}
@@ -46,9 +46,13 @@ class Session:
         if self.dictating:
             fb = self._dictate(text)
         else:
+            text = drop_repeats(text)
             cmd = parse(text, custom_phrases=self.profile.custom_phrases)
+            steps = None if cmd else parse_steps(text, self.profile.custom_phrases)
             if cmd is not None:
                 fb = self._execute(cmd)
+            elif steps:
+                fb = self._execute_steps(steps)
             elif self.assistant is None:
                 fb = Feedback("I only know the basic commands right now. "
                               "Say help to hear them.", ok=False)
@@ -84,6 +88,15 @@ class Session:
                                 "Say stop dictation when you're done.")
             return self.controller.execute(cmd)
 
+    def _execute_steps(self, steps: list) -> Feedback:
+        """Run a chain like "open safari and zoom in" without the AI."""
+        fb = Feedback()
+        for cmd in steps:
+            fb = self._execute(cmd)
+            if self.controller.pending is not None or not fb.ok or fb.sleep:
+                return fb  # a "yes or no?" question, or a failure: stop here
+        return fb
+
     def _dictate(self, text: str) -> Feedback:
         said = normalize(text)
         if said in STOP_DICTATION:
@@ -118,8 +131,11 @@ class Session:
                 results.append(f"{raw}: {fb.speech or ('done' if fb.ok else 'failed')}")
             return results, False
 
-        reply = self.assistant.ask(text, execute, self.read_screen)
         lang = None if (lang or self.profile.language) in ("en", "auto") else (lang or self.profile.language)
+        if lang:
+            # The request arrives translated; questions go back in the user's language.
+            text += f"\n(Write any ask question in the language with code '{lang}'.)"
+        reply = self.assistant.ask(text, execute, self.read_screen)
         return Feedback(reply.text or None, ok=reply.ok, lang=lang)
 
     def _track_misses(self, fb: Feedback):

@@ -35,10 +35,12 @@ class Profile:
 
     # Camera
     camera: bool = False
-    camera_pointer: str = "head"   # "head", "eyes" or "off" (blinks only)
-    blink_action: str = "click"    # what a double blink does: "click", "switch", "off"
+    camera_pointer: str = "off"    # "head", "eyes", "scroll" (tilt to scroll) or "off" (blinks only)
+    blink_action: str = "off"      # what a double blink does: "click", "switch", "off"
     smoothing: int = 5             # tremor filter, 1 (responsive) - 10 (very steady)
     dwell_click: bool = False
+    hand_box: list = None          # calibrated finger reach [left, top, right, bottom]
+    hand_gestures: bool = True     # pinch to grab and scroll, double pinch = Enter
     dwell_seconds: float = 1.2
 
     @classmethod

@@ -31,6 +31,8 @@ Use Python 3.11 or 3.12 (MediaPipe doesn't support newer versions yet).
      releases page (thewh1teagle/kokoro-onnx)
    - for the camera: `face_landmarker.task` from
      https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task
+   - for hand gestures: `hand_landmarker.task` from
+     https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task
 
 3. Install [Ollama](https://ollama.com) and a model with tool calling
    (set `OLLAMA_MODEL` in config.py):
@@ -90,12 +92,22 @@ It also understands other languages: set `"language"` in profile.json
 | Do | Result |
 |---|---|
 | move your head (head mode) or eyes (eye mode) | Moves the pointer |
+| tilt your head down / up (**scroll mode**) | Scrolls; tilt further to scroll faster |
+| look at the middle of the screen after the 3 s countdown, hold still 2 s | Calibrates (also after "recenter") |
 | **double blink** | Click (or "select" in switch scanning: say "blink switch") |
-| **close eyes ~1 second** | Freeze / unfreeze the pointer, to read or rest |
+| **close eyes ~2 seconds** | Freeze / unfreeze the pointer, to read or rest |
 | hold still (after "dwell on") | Dwell click |
+| first run / "calibrate hand" | Point at a dot in each corner and hold still: your reach becomes the screen |
+| **one finger up** (index only) | Moves the pointer like a trackpad: slow = precise, fast = far. Lower the finger to reposition your hand |
+| **pinch** thumb + index finger **and hold** | Locks the pointer; move your hand up/down to scroll |
+| **pinch once** | Click where the pointer is (the pointer holds still while you pinch) |
+| **pinch twice** quickly | Press Enter |
 
-Voice: "head mode", "eye mode", "pointer off", "recenter", "steadier" /
-"more responsive" (tremor filter), "dwell on/off", "freeze" / "unfreeze".
+The camera follows your **hand** by default. The head/eye pointer and
+blinks are off; turn them on with "head mode" / "eye mode" / "blink click"
+(or "use my head" / "use both").
+Voice: "head mode", "eye mode", "scroll mode", "pointer off", "recenter", "steadier" /
+"more responsive" (tremor filter), "dwell on/off", "hands on/off", "freeze" / "unfreeze".
 Eye mode is experimental: webcam gaze is only accurate to a few centimetres,
 so combine it with zoom or the grid.
 

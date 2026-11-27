@@ -66,6 +66,7 @@ class Dashboard:
         self._make_click_through(self.root)
 
         self.grid_win = None
+        self.target_win = None
         self.root.after(100, self._poll)
 
     # ---- API (any thread) -----------------------------------------------
@@ -97,6 +98,8 @@ class Dashboard:
                 self._show_scan(fields["scan"])
             if "grid" in fields:
                 self._show_grid(fields["grid"])
+            if "target" in fields:
+                self._show_target(fields["target"])
         self.root.after(50, self._poll)
 
     def _flash(self, kind):
@@ -156,6 +159,32 @@ class Dashboard:
             c.create_text(cx, cy, text=str(n), fill=config.DASHBOARD_ACCENT,
                           font=("Segoe UI", size, "bold"))
         self.root.lift()
+
+    def _show_target(self, target):
+        """A big dot for hand calibration: target=(x, y, label) or None."""
+        if self.target_win is not None:
+            self.target_win.destroy()
+            self.target_win = None
+        if target is None:
+            return
+        x, y, label = target
+        size = 170
+        sw, sh = self.root.winfo_screenwidth(), self.root.winfo_screenheight()
+        left = int(min(max(x - size / 2, 0), sw - size))
+        top = int(min(max(y - size / 2, 0), sh - size))
+        win = tk.Toplevel(self.root)
+        win.overrideredirect(True)
+        win.attributes("-topmost", True)
+        win.geometry(f"{size}x{size}+{left}+{top}")
+        c = tk.Canvas(win, width=size, height=size, bg="black", highlightthickness=0)
+        c.pack()
+        cx, cy = x - left, y - top  # dot centre inside the window
+        for r, colour in ((46, config.DASHBOARD_ACCENT), (30, "black"), (16, "#FF3B30")):
+            c.create_oval(cx - r, cy - r, cx + r, cy + r, fill=colour, outline="")
+        ty = cy + 62 if cy < size / 2 else cy - 62
+        c.create_text(size / 2, ty, text=label, fill="white", font=("Helvetica", 16, "bold"))
+        self.target_win = win
+        self._make_click_through(win)
 
     def _make_click_through(self, win):
         if not IS_WINDOWS:

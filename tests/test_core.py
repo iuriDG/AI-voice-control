@@ -3,6 +3,7 @@ Tests for the parts that don't need a mic, speakers, camera or Ollama.
 Run from the project folder:  python -m unittest discover tests
 """
 
+import json
 import os
 import sys
 import tempfile
@@ -14,15 +15,20 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 import config  # noqa: E402
 import llm  # noqa: E402
 from actions import Controller  # noqa: E402
-from camera import (BlinkDetector, DwellClicker, OneEuroFilter, head_feature,  # noqa: E402
-                    to_screen)
-from commands import Command, parse  # noqa: E402
+from camera import (BlinkDetector, Calibrator, DwellClicker, OneEuroFilter, head_feature,  # noqa: E402
+                    PinchGesture, hand_to_screen, one_finger_up, pinch_ratio,
+                    scroll_speed, to_screen)
+from actions import IS_MAC  # noqa: E402
+from commands import Command, parse, parse_steps  # noqa: E402
 from grid import GridState  # noqa: E402
 from llm import Assistant, AssistantReply  # noqa: E402
 from session import Session  # noqa: E402
 from switch_scan import MENU, SwitchScanner  # noqa: E402
 from ui_elements import Element, best_match  # noqa: E402
 from user_profile import Profile  # noqa: E402
+
+
+CLOSE_KEYS = "hotkey('command', 'w')" if IS_MAC else CLOSE_KEYS
 
 
 # ---- parsing --------------------------------------------------------------
@@ -133,15 +139,15 @@ class ControllerTests(TempProfileTest):
     def test_close_requires_confirmation(self):
         fb = self.ctl.execute(Command("close_window"))
         self.assertIn("yes or no", fb.speech)
-        self.assertNotIn("hotkey('alt', 'f4')", self.ctl.log)
+        self.assertNotIn(CLOSE_KEYS, self.ctl.log)
         self.ctl.execute(Command("confirm", "yes"))
-        self.assertIn("hotkey('alt', 'f4')", self.ctl.log)
+        self.assertIn(CLOSE_KEYS, self.ctl.log)
 
     def test_other_command_cancels_pending(self):
         self.ctl.execute(Command("close_window"))
         self.ctl.execute(Command("click"))
         self.ctl.execute(Command("confirm", "yes"))
-        self.assertNotIn("hotkey('alt', 'f4')", self.ctl.log)
+        self.assertNotIn(CLOSE_KEYS, self.ctl.log)
 
     def test_repeat(self):
         self.ctl.execute(Command("scroll", "down", 2))
@@ -201,6 +207,174 @@ class GridTests(unittest.TestCase):
         self.assertEqual(g.center(), (int(1280 + 1920 / 9 / 3 * 1.5), int(720 + 1080 / 9 / 3 * 1.5)))
 
 
+class HeadScrollTests(unittest.TestCase):
+    def test_dead_zone_then_proportional(self):
+        self.assertEqual(scroll_speed(0.03, 0.06, 0.2), 0.0)    # small nod: nothing
+        self.assertAlmostEqual(scroll_speed(0.16, 0.06, 0.2), 0.5)  # tilt down: half speed
+        self.assertAlmostEqual(scroll_speed(-0.16, 0.06, 0.2), -0.5)  # tilt up
+        self.assertEqual(scroll_speed(1.0, 0.06, 0.2), 1.0)     # capped
+
+    def test_voice_command(self):
+        self.assertEqual(parse("scroll mode"), Command("pointer_mode", "scroll"))
+        self.assertEqual(parse("head scrolling"), Command("pointer_mode", "scroll"))
+        self.assertEqual(parse("scroll down").name, "scroll")    # unchanged
+
+
+def fake_hand(up):
+    """Hand pointing upward; `up` = which of index/middle/ring/little are raised."""
+    pts = [SimpleNamespace(x=0.5, y=0.5) for _ in range(21)]
+    pts[0] = SimpleNamespace(x=0.5, y=0.9)                       # wrist
+    for (tip, joint), raised in zip([(8, 6), (12, 10), (16, 14), (20, 18)], up):
+        pts[joint] = SimpleNamespace(x=0.5, y=0.6)
+        pts[tip] = SimpleNamespace(x=0.5, y=0.4 if raised else 0.7)
+    return pts
+
+
+class HintEchoTests(unittest.TestCase):
+    def test_echo_detected(self):
+        import importlib, types
+        sys.modules.setdefault("faster_whisper", types.SimpleNamespace(WhisperModel=None))
+        t = importlib.import_module("transcribe")
+        hint = "Click. Double click. Right click. Scroll down."
+        self.assertTrue(t.is_hint_echo("Click. Double click.", hint))
+        self.assertFalse(t.is_hint_echo("Double click.", hint))        # one command: real
+        self.assertFalse(t.is_hint_echo("Scroll down. Click.", hint))  # not in hint order
+
+
+class FingerPointerTests(unittest.TestCase):
+    def test_one_finger(self):
+        self.assertTrue(one_finger_up(fake_hand([True, False, False, False])))
+        self.assertFalse(one_finger_up(fake_hand([True, True, False, False])))   # two fingers
+        self.assertFalse(one_finger_up(fake_hand([False, False, False, False])))  # fist
+        self.assertFalse(one_finger_up(fake_hand([True, True, True, True])))     # open hand
+
+    def test_hand_box_from_corners(self):
+        from camera import corner_targets, hand_box_from_corners
+        # User reaches 0.3..0.7 of the picture for dots inset 10% from the edges.
+        box = hand_box_from_corners([(0.3, 0.3), (0.7, 0.3), (0.7, 0.7), (0.3, 0.7)], 0.1)
+        self.assertEqual([round(v, 3) for v in box], [0.25, 0.25, 0.75, 0.75])
+        # ...so pointing where the top-left dot was lands on the top-left dot.
+        tx, ty = corner_targets(1001, 1001, 0.1)[0]
+        x, y = hand_to_screen(1 - 0.3, 0.3, box, 1001, 1001)
+        self.assertAlmostEqual(x, tx, delta=2)
+        self.assertAlmostEqual(y, ty, delta=2)
+        self.assertIsNone(hand_box_from_corners([(0.5, 0.5)] * 4, 0.1))  # didn't move
+
+    def test_acceleration(self):
+        from camera import accel_gain
+        self.assertEqual(accel_gain(0.01, 0.4, 2.5, 0.08, 0.8), 0.4)   # slow: precise
+        self.assertEqual(accel_gain(2.0, 0.4, 2.5, 0.08, 0.8), 2.5)    # fast: far
+        self.assertAlmostEqual(accel_gain(0.44, 0.4, 2.5, 0.08, 0.8), 1.45)
+
+    def test_mapping_is_mirrored_and_clamped(self):
+        box = (0.2, 0.15, 0.8, 0.7)
+        self.assertEqual(hand_to_screen(0.8, 0.15, box, 1001, 501), (0, 0))      # your left, top
+        self.assertEqual(hand_to_screen(0.2, 0.7, box, 1001, 501), (1000, 500))  # your right, bottom
+        self.assertEqual(hand_to_screen(0.0, 1.0, box, 1001, 501), (1000, 500))  # outside: clamped
+
+
+class EyeBaselineTests(unittest.TestCase):
+    def test_thresholds_follow_your_open_eyes(self):
+        from camera import EyeBaseline
+        eyes = EyeBaseline(closed_above=0.3, open_above=0.12)
+        for _ in range(40):
+            close_t, open_t = eyes.update(0.33)      # laptop camera: open eyes read 0.33
+        self.assertAlmostEqual(close_t, 0.63)
+        self.assertAlmostEqual(open_t, 0.45)
+        self.assertLess(0.33, open_t)                 # open eyes no longer count as closed
+        for _ in range(3):
+            eyes.update(0.9)                          # a blink barely moves the baseline
+        self.assertAlmostEqual(eyes.update(0.33)[0], 0.63)
+
+
+class CalibratorTests(unittest.TestCase):
+    def test_counts_down_then_measures(self):
+        c = Calibrator(delay_s=3, duration_s=2, still=0.04)
+        self.assertEqual(c.update((0.0, 0.0), 0.0)[0], "countdown")
+        self.assertEqual(c.update((0.5, 0.5), 2.9)[0], "countdown")   # moving is fine here
+        self.assertEqual(c.update((0.1, 0.1), 3.0)[0], "measuring")
+        self.assertEqual(c.update((0.11, 0.1), 4.0)[0], "measuring")
+        status, _, center = c.update((0.1, 0.11), 5.0)
+        self.assertEqual(status, "done")
+        self.assertAlmostEqual(center[0], 0.1033, places=3)
+
+    def test_moving_restarts_measurement(self):
+        c = Calibrator(delay_s=0, duration_s=2, still=0.04)
+        c.update((0.0, 0.0), 0.0)
+        self.assertEqual(c.update((0.3, 0.0), 1.5)[0], "hold still")
+        self.assertEqual(c.update((0.3, 0.0), 3.0)[0], "measuring")   # 1.5 s since restart
+        self.assertEqual(c.update((0.3, 0.0), 3.6)[0], "done")
+
+
+class PinchTests(unittest.TestCase):
+    def run_frames(self, g, frames):
+        """frames: (t, ratio, y). Returns the events that fired."""
+        return [g.update(r, y, t) for t, r, y in frames]
+
+    def test_ratio_ignores_distance_to_camera(self):
+        def hand(scale):
+            pts = [SimpleNamespace(x=0.5, y=0.5) for _ in range(21)]
+            pts[0] = SimpleNamespace(x=0.5, y=0.5 + 0.2 * scale)   # wrist
+            pts[4] = SimpleNamespace(x=0.5, y=0.5)                  # thumb tip
+            pts[8] = SimpleNamespace(x=0.5 + 0.02 * scale, y=0.5)   # index tip
+            return pts
+        self.assertAlmostEqual(pinch_ratio(hand(1)), pinch_ratio(hand(2)))
+
+    def test_hold_grabs_and_scrolls_then_releases(self):
+        g = PinchGesture(hold_s=0.3)
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.4, 0.1, 0.5), (0.5, 0.1, 0.45),
+                                  (0.6, 1.0, 0.45)])
+        self.assertEqual(out[1][0], "grab")
+        self.assertAlmostEqual(out[2][1], -0.05)   # hand moved up
+        self.assertEqual(out[3][0], "release")
+
+    def test_double_pinch(self):
+        g = PinchGesture()
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.1, 1.0, 0.5),
+                                  (0.3, 0.1, 0.5), (0.4, 1.0, 0.5)])
+        self.assertEqual([e for e, _ in out], [None, None, None, "double"])
+
+    def test_flicker_is_not_a_pinch(self):
+        g = PinchGesture()
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.03, 1.0, 0.5),
+                                  (0.2, 0.1, 0.5), (0.23, 1.0, 0.5)])
+        self.assertTrue(all(e is None for e, _ in out))
+
+    def test_single_pinch_is_a_tap_once_no_second_follows(self):
+        g = PinchGesture()
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.15, 1.0, 0.5),   # pinch
+                                  (0.5, 1.0, 0.5),                     # still waiting
+                                  (1.0, 1.0, 0.5), (1.1, 1.0, 0.5)])
+        self.assertEqual([e for e, _ in out], [None, None, None, "tap", None])
+
+    def test_double_pinch_is_not_also_a_tap(self):
+        g = PinchGesture()
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.15, 1.0, 0.5),
+                                  (0.3, 0.1, 0.5), (0.45, 1.0, 0.5), (2.0, 1.0, 0.5)])
+        self.assertEqual([e for e, _ in out], [None, None, None, "double", None])
+
+    def test_hand_leaving_view_releases(self):
+        g = PinchGesture(hold_s=0.3)
+        self.run_frames(g, [(0.0, 0.1, 0.5), (0.4, 0.1, 0.5)])
+        self.assertEqual(g.update(None, 0.0, 0.5)[0], "release")
+
+    def test_input_choice(self):
+        from commands import input_choice
+        self.assertEqual(input_choice("My head."), "head")
+        self.assertEqual(input_choice("I'm using my hand"), "hand")
+        self.assertEqual(input_choice("both please"), "both")
+        self.assertIsNone(input_choice("banana"))
+        self.assertEqual(parse("use my hand"), Command("input_mode", "hand"))
+
+    def test_calibrate_command(self):
+        self.assertEqual(parse("calibrate hand"), Command("calibrate_hand"))
+        self.assertEqual(parse("recalibrate my finger"), Command("calibrate_hand"))
+
+    def test_voice_command(self):
+        self.assertEqual(parse("hands off"), Command("hands", "off"))
+        self.assertEqual(parse("hand gestures on"), Command("hands", "on"))
+
+
 # ---- session, dictation and the AI ---------------------------------------
 
 class FakeAssistant:
@@ -242,13 +416,32 @@ class SessionTests(TempProfileTest):
         s = Session(self.ctl, FakeAssistant([["close window"], ["click"]]))
         fb = s.handle("get rid of this")
         self.assertIn("yes or no", fb.speech)
-        self.assertNotIn("hotkey('alt', 'f4')", self.ctl.log)
+        self.assertNotIn(CLOSE_KEYS, self.ctl.log)
         self.assertNotIn("click()", self.ctl.log)  # agent stopped and waited
 
     def test_bad_ai_command_is_ignored(self):
         s = Session(self.ctl, FakeAssistant([["format the hard drive"]]))
         s.handle("do something weird")
         self.assertEqual(self.ctl.log, [])
+
+    def test_command_chain_skips_the_ai(self):
+        s = Session(self.ctl, FakeAssistant([["format the hard drive"]]))
+        s.handle("open safari and zoom in")
+        self.assertTrue(any("safari" in e.lower() for e in self.ctl.log))
+        self.assertGreater(len(self.ctl.log), 1)
+
+    def test_chain_parsing(self):
+        self.assertEqual([c.name for c in parse_steps("scroll down twice then press enter")],
+                         ["scroll", "scroll", "key"])
+        self.assertIsNone(parse_steps("click save and exit"))        # "exit" unknown -> AI
+        self.assertIsNone(parse_steps("type hi and press enter"))    # ambiguous -> AI
+        self.assertEqual(parse_steps("open notes and type fish and chips")[-1].arg,
+                         "fish and chips")
+
+    def test_whisper_repeat_is_collapsed(self):
+        Session(self.ctl).handle("Open Chrome. Open Chrome.")
+        self.assertFalse(any("open chrome" in e.lower() for e in self.ctl.log))
+        self.assertTrue(any("chrome" in e.lower() for e in self.ctl.log))
 
     def test_personal_phrase_in_session(self):
         self.profile.custom_phrases["tap"] = "click"
@@ -305,16 +498,14 @@ class OllamaAgentTests(TempProfileTest):
         a._chat = fake_chat
         return a, sent
 
+    @staticmethod
+    def said(*commands):
+        return {"role": "assistant", "content": json.dumps({"commands": list(commands)})}
+
     def test_multi_step_with_screen_reading(self):
         a, sent = self.scripted([
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"function": {"name": "run_command", "arguments": {"commands": ["open outlook"]}}}]},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"function": {"name": "read_screen", "arguments": {}}}]},
-            {"role": "assistant", "content": "", "tool_calls": [
-                {"function": {"name": "run_command",
-                              "arguments": {"commands": ["click reply", "type I'll be late"]}}}]},
-            {"role": "assistant", "content": "I replied to the email."},
+            self.said("open outlook", "read screen"),
+            self.said("click reply", "type I'll be late"),
         ])
         old_delay, config.AGENT_STEP_DELAY_S = config.AGENT_STEP_DELAY_S, 0
         try:
@@ -322,14 +513,33 @@ class OllamaAgentTests(TempProfileTest):
             fb = s.handle("reply to the last email saying I'll be late")
         finally:
             config.AGENT_STEP_DELAY_S = old_delay
-        self.assertEqual(fb.speech, "I replied to the email.")
+        self.assertIsNone(fb.speech)  # success is silent: the user can see it
+        self.assertTrue(fb.ok)
+        self.assertTrue(any("outlook" in e for e in self.ctl.log))
         self.assertIn("click_element('reply')", self.ctl.log)
-        self.assertIn("- Button: Reply", sent[2][-1]["content"])  # screen fed back
+        self.assertIn("- Button: Reply", sent[1][-1]["content"])  # screen fed back
 
-    def test_inline_json_tool_call(self):
-        calls = llm._inline_tool_call('```json\n{"name": "run_command", '
-                                      '"arguments": {"commands": ["zoom in"]}}\n```')
-        self.assertEqual(calls, [("run_command", {"commands": ["zoom in"]})])
+    def test_ai_question_is_spoken(self):
+        a, _ = self.scripted([self.said("ask Which file should I delete?")])
+        fb = Session(self.ctl, a).handle("delete it")
+        self.assertEqual(fb.speech, "Which file should I delete?")
+        self.assertEqual(self.ctl.log, [])
+
+    def test_small_model_slips_are_repaired(self):
+        self.assertEqual(llm.clean_commands(["type", "hello world", "press enter."]),
+                         ["type hello world", "press enter"])
+        self.assertEqual(llm.clean_commands(["open", "notes", "format the hard drive"]),
+                         ["open notes"])
+
+    def test_commands_extracted_from_messy_reply(self):
+        msg = {"content": '```json\n{"commands": ["zoom in"]}\n```'}
+        self.assertEqual(llm.extract_commands(msg), ["zoom in"])
+        self.assertEqual(llm.extract_commands({"content": "sure!"}), [])
+
+    def test_nothing_usable_is_a_failure(self):
+        a, _ = self.scripted([self.said("format the hard drive")])
+        reply = a.ask("do something weird", lambda c: ([], False))
+        self.assertFalse(reply.ok)
 
     def test_ollama_not_running(self):
         a = Assistant(host="http://127.0.0.1:9")

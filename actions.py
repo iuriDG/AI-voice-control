@@ -57,6 +57,7 @@ class Controller:
         self.grid_view = None            # set by main: draws the grid overlay
         self.camera_paused = False       # read by camera.py
         self.recenter_requested = False  # read by camera.py
+        self.hand_calibration_requested = False  # read by camera.py
         self._mouse_held = False
         self._original_os_speed: Optional[int] = None
         self._gui = None
@@ -116,10 +117,29 @@ class Controller:
         s = self._gui.size()
         return (s[0], s[1])
 
+    def position(self) -> tuple[int, int]:
+        if self.dry_run:
+            return (960, 540)
+        p = self._gui.position()
+        return (p[0], p[1])
+
     def move_to(self, x: int, y: int):
         """Used by the camera pointer: absolute move, no logging (30x a second)."""
         if not self.dry_run:
             self._gui.moveTo(x, y, _pause=False)
+
+    def scroll_by(self, notches: int):
+        """Used by head scrolling: called often, so no logging or pause.
+        Positive = down."""
+        if notches and not self.dry_run:
+            units = notches * (120 if IS_WINDOWS else 5)
+            self._gui.scroll(-units, _pause=False)
+
+    def scroll_lines(self, lines: int):
+        """Fine scrolling for hand gestures, one line at a time. Positive = down."""
+        if lines and not self.dry_run:
+            units = lines * (24 if IS_WINDOWS else 1)  # Windows: 120 units = 5 lines
+            self._gui.scroll(-units, _pause=False)
 
     def shutdown(self):
         """Put the OS pointer speed back the way we found it."""
@@ -412,6 +432,8 @@ class Controller:
         self._save()
         return Feedback({"head": "Head pointer on. Look at the middle of the screen.",
                          "eyes": "Eye pointer on. Look at the middle of the screen.",
+                         "scroll": "Head scrolling on. Look at the middle of the screen, "
+                                   "then tilt your head down or up to scroll.",
                          "off": "Camera pointer off. Blinks still work."}[cmd.arg])
 
     def _do_freeze(self, cmd):
@@ -430,6 +452,30 @@ class Controller:
         self._save()
         return Feedback(f"Dwell clicking {cmd.arg}.")
 
+    def _do_input_mode(self, cmd):
+        """What the camera follows: the head, the hand, or both."""
+        choice = cmd.arg
+        self.profile.camera_pointer = "head" if choice in ("head", "both") else "off"
+        self.profile.hand_gestures = choice in ("hand", "both")
+        self.camera_paused = False
+        self.recenter_requested = True
+        self._save()
+        return Feedback({
+            "head": "Head it is. In 3 seconds, look at the middle of the screen and hold still.",
+            "hand": "Hand it is. Raise one finger to move the pointer, pinch and hold to scroll.",
+            "both": "Both. In 3 seconds, look at the middle of the screen and hold still.",
+        }[choice])
+
+    def _do_calibrate_hand(self, cmd):
+        self.hand_calibration_requested = True
+        return Feedback("Point your finger at each dot and hold still until the beep.")
+
+    def _do_hands(self, cmd):
+        self.profile.hand_gestures = cmd.arg == "on"
+        self._save()
+        return Feedback("Hand gestures on. Pinch and hold to scroll, pinch twice for Enter."
+                        if self.profile.hand_gestures else "Hand gestures off.")
+
     def _do_blink(self, cmd):
         self.profile.blink_action = cmd.arg
         self._save()
@@ -438,6 +484,8 @@ class Controller:
                          "off": "Blink actions off."}[cmd.arg])
 
     def _do_recenter(self, cmd):
+        if self.profile.camera_pointer == "off":  # hand only: "calibrate" means the hand
+            return self._do_calibrate_hand(cmd)
         self.recenter_requested = True
         return Feedback("Look at the middle of the screen.")
 

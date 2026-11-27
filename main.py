@@ -31,7 +31,9 @@ from user_profile import Profile
 
 def make_assistant():
     from llm import Assistant
-    return Assistant()
+    assistant = Assistant()
+    assistant.warm_up()  # load the model now, not on the first request
+    return assistant
 
 
 def screen_reader():
@@ -86,7 +88,9 @@ def voice_loop(session: Session, presenter: Presenter, ui):
                 break
 
             ui.set(status="THINKING…")
-            text, lang = transcribe(audio, profile.language)
+            # Commands are translated to English; dictation stays as spoken.
+            text, lang = transcribe(audio, profile.language,
+                                    translate=not session.dictating)
             print(f"You said: {text!r}")
             fb = session.handle(text, lang) if text else session.heard_nothing()
             presenter.present(fb)
@@ -123,6 +127,9 @@ def main():
     args = parser.parse_args()
 
     profile = Profile.load()
+    if args.dry_run:
+        # Practice mode: setting changes ("scroll mode"...) last only for this run.
+        profile.save = lambda *a, **k: None
     if args.switch:
         profile.switch_mode = args.switch
     use_camera = args.camera or profile.camera
