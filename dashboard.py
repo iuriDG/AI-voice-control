@@ -1,14 +1,16 @@
 """
-Accessibility dashboard: a small always-on-top overlay in the top-right
+Accessibility dashboard: a small always-on-top window in the top-right
 corner showing what the assistant is doing and the current settings, plus
 the full-screen mouse grid.
+
+- A normal window: move it, minimise it, or close it (closing quits the app).
 
 - Large, high-contrast text (yellow/white on black).
 - The border flashes on every result (green ✓ / red ✗, with text, so it
   doesn't depend on colour vision): feedback for Deaf users.
 - Shows the switch-scanning menu in very large text.
-- Click-through on Windows: the pointer passes straight through, so a
-  click can never land on the overlay by accident.
+- The grid and calibration overlays are click-through on Windows, so a
+  click can never land on them by accident.
 - Thread-safe: other threads call set(...); Tk runs on the main thread.
 """
 
@@ -29,8 +31,10 @@ class Dashboard:
         self._q: queue.Queue = queue.Queue()
         self.root = tk.Tk()
         self.root.title("Voice control")
-        self.root.overrideredirect(True)
+        # A normal window (title bar with close / minimise), kept on top so
+        # the status stays visible while the user works in other apps.
         self.root.attributes("-topmost", True)
+        self.root.protocol("WM_DELETE_WINDOW", self._close)
         self.root.attributes("-alpha", 0.92)
         # The border is the flash. Tk uses highlightcolor when the window has
         # focus and highlightbackground when it doesn't, so set both.
@@ -62,8 +66,7 @@ class Dashboard:
 
         self.root.update_idletasks()
         self._x = self.root.winfo_screenwidth() - 480
-        self.root.geometry(f"+{self._x}+20")
-        self._make_click_through(self.root)
+        self.root.geometry(f"+{self._x}+40")
 
         self.grid_win = None
         self.target_win = None
@@ -79,6 +82,11 @@ class Dashboard:
     def run(self):
         self.root.mainloop()
 
+    def _close(self):
+        """The window's close button quits the whole app."""
+        print("Dashboard closed. Quitting.")
+        self.root.destroy()
+
     # ---- Tk thread -------------------------------------------------------
 
     def _poll(self):
@@ -91,7 +99,11 @@ class Dashboard:
                 if name in fields:
                     getattr(self, name).config(text=fields[name])
             if "visible" in fields:
-                self.root.deiconify() if fields["visible"] else self.root.withdraw()
+                if fields["visible"]:
+                    self.root.deiconify()  # also restores it when minimised
+                    self.root.lift()
+                else:
+                    self.root.withdraw()
             if "flash" in fields:
                 self._flash(fields["flash"])
             if "scan" in fields:
