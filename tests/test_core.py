@@ -337,8 +337,8 @@ class PinchTests(unittest.TestCase):
 
     def test_double_pinch(self):
         g = PinchGesture()
-        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.1, 1.0, 0.5),
-                                  (0.3, 0.1, 0.5), (0.4, 1.0, 0.5)])
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.2, 1.0, 0.5),
+                                  (0.4, 0.1, 0.5), (0.6, 1.0, 0.5)])
         self.assertEqual([e for e, _ in out], [None, None, None, "double"])
 
     def test_flicker_is_not_a_pinch(self):
