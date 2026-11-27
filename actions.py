@@ -270,11 +270,19 @@ class Controller:
 
     # ---- keyboard -------------------------------------------------------
 
+    def _keys_to_user_app(self):
+        """Keystrokes must reach the user's app, never our own window."""
+        if not self.dry_run:
+            import focus
+            focus.give_back_from_any_thread()
+
     def _do_key(self, cmd):
+        self._keys_to_user_app()
         self._gui_call("press", cmd.arg)
         return Feedback()
 
     def _do_hotkey(self, cmd):
+        self._keys_to_user_app()
         keys = cmd.arg.split("+")
         if IS_MAC:
             keys = ["command" if k == "ctrl" else k for k in keys]
@@ -282,6 +290,7 @@ class Controller:
         return Feedback()
 
     def _do_type_text(self, cmd):
+        self._keys_to_user_app()
         self._gui_call("write", cmd.arg, interval=0.01)
         return Feedback()
 
@@ -462,7 +471,7 @@ class Controller:
         self._save()
         return Feedback({
             "head": "Head it is. In 3 seconds, look at the middle of the screen and hold still.",
-            "hand": "Hand it is. Raise one finger to move the pointer, pinch and hold to scroll.",
+            "hand": "Hand it is. Point like a finger gun and lower your thumb to click.",
             "both": "Both. In 3 seconds, look at the middle of the screen and hold still.",
         }[choice])
 
@@ -473,7 +482,7 @@ class Controller:
     def _do_hands(self, cmd):
         self.profile.hand_gestures = cmd.arg == "on"
         self._save()
-        return Feedback("Hand gestures on. Pinch and hold to scroll, pinch twice for Enter."
+        return Feedback("Hand gestures on. Point like a finger gun, lower your thumb to click, pinch and hold to scroll."
                         if self.profile.hand_gestures else "Hand gestures off.")
 
     def _do_blink(self, cmd):

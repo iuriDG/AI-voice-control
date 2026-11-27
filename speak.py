@@ -6,6 +6,17 @@ import config
 
 _kokoro = None
 
+# Big output buffer: with the camera thread keeping Python busy, a small
+# buffer runs dry and the voice crackles. Half a second ahead is plenty.
+_OUTPUT_LATENCY_S = 0.5
+
+
+def _play(samples, sample_rate: int, latency=_OUTPUT_LATENCY_S):
+    """Play audio and wait until it has finished."""
+    samples = np.clip(np.asarray(samples, dtype=np.float32), -1.0, 1.0)
+    sd.play(samples, sample_rate, latency=latency, blocksize=2048)
+    sd.wait()
+
 
 def _get_kokoro():
     global _kokoro
@@ -23,8 +34,7 @@ def speak(text: str, speed: float = 1.0, lang: str = "en"):
         speed=speed,
         lang=kokoro_lang,
     )
-    sd.play(samples, sample_rate)
-    sd.wait()
+    _play(samples, sample_rate)
 
 
 # Short tones instead of speech for fast actions like "click": quicker,
@@ -48,5 +58,4 @@ def beep(kind: str):
         tone[:fade] *= np.linspace(0, 1, fade)
         tone[-fade:] *= np.linspace(1, 0, fade)
         parts.append(tone)
-    sd.play(np.concatenate(parts).astype(np.float32), sr)
-    sd.wait()  # finish before the mic opens, so we don't record our own beep
+    _play(np.concatenate(parts), sr, latency="high")  # short: small buffer is fine; waits: the mic mustn't record our own beep

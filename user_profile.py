@@ -39,6 +39,7 @@ class Profile:
     blink_action: str = "off"      # what a double blink does: "click", "switch", "off"
     smoothing: int = 5             # tremor filter, 1 (responsive) - 10 (very steady)
     dwell_click: bool = False
+    hand_map: dict = None          # 9-point curved calibration (see camera.fit_hand_map)
     hand_box: list = None          # calibrated finger reach [left, top, right, bottom]
     hand_gestures: bool = True     # pinch to grab and scroll, double pinch = Enter
     dwell_seconds: float = 1.2

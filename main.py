@@ -18,6 +18,7 @@ Every input can be used alone or combined:
 """
 
 import argparse
+import sys
 import threading
 import time
 
@@ -113,6 +114,10 @@ def text_loop(session: Session, presenter: Presenter):
 
 
 def main():
+    # Let the audio thread in more often while the camera thread is busy
+    # (default 5 ms); stops the voice from crackling.
+    sys.setswitchinterval(0.001)
+
     parser = argparse.ArgumentParser(description=__doc__,
                                      formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--text", action="store_true", help="type instead of speaking")

@@ -267,11 +267,63 @@ class FingerPointerTests(unittest.TestCase):
         self.assertAlmostEqual(y, ty, delta=2)
         self.assertIsNone(hand_box_from_corners([(0.5, 0.5)] * 4, 0.1))  # didn't move
 
+    def test_nine_point_map_follows_a_curved_reach(self):
+        from camera import apply_hand_map, cal_targets, fit_hand_map
+        targets = cal_targets(1000, 1000, 0.06)
+        uv = [(u, v) for _, _, _, u, v in targets]
+        # The user's reach is curved (an arc), not a rectangle.
+        def reach(u, v):
+            return 0.3 + 0.4 * u + 0.05 * (v - 0.5) ** 2, 0.3 + 0.35 * v + 0.03 * u * v
+        points = [reach(u, v) for u, v in uv]
+        m = fit_hand_map(points, uv)
+        self.assertIsNotNone(m)
+        self.assertLess(m["error"], 0.01)
+        for (_, sx, sy, u, v), (mx, my) in zip(targets, points):
+            x, y = apply_hand_map(m, 1 - mx, my, 1000, 1000)  # raw image x is unmirrored
+            self.assertAlmostEqual(x, sx, delta=8)
+            self.assertAlmostEqual(y, sy, delta=8)
+
+    def test_nine_point_rejects_nonsense(self):
+        from camera import cal_targets, fit_hand_map
+        uv = [(u, v) for _, _, _, u, v in cal_targets(1000, 1000, 0.06)]
+        self.assertIsNone(fit_hand_map([(0.5, 0.5)] * 9, uv))                 # never moved
+        import random
+        random.seed(1)
+        jumbled = [(0.3 + 0.4 * random.random(), 0.3 + 0.4 * random.random()) for _ in uv]
+        self.assertIsNone(fit_hand_map(jumbled, uv))                          # random dots
+
+    def test_deadband_holds_still(self):
+        from camera import deadband
+        self.assertEqual(deadband((100, 100), (103, 102), 6), (100, 100))   # wobble: stays
+        x, y = deadband((100, 100), (110, 100), 6)
+        self.assertAlmostEqual(x, 104)                                       # moves, no jump
+        self.assertEqual(deadband(None, (5, 5), 6), (5, 5))
+
+    def test_min_box(self):
+        from camera import ensure_min_box
+        box = ensure_min_box([0.44, 0.52, 0.72, 0.71], 0.35, 0.30)
+        self.assertAlmostEqual(box[2] - box[0], 0.35)
+        self.assertAlmostEqual(box[3] - box[1], 0.30)
+        self.assertAlmostEqual((box[0] + box[2]) / 2, 0.58)  # same centre
+
     def test_acceleration(self):
         from camera import accel_gain
         self.assertEqual(accel_gain(0.01, 0.4, 2.5, 0.08, 0.8), 0.4)   # slow: precise
         self.assertEqual(accel_gain(2.0, 0.4, 2.5, 0.08, 0.8), 2.5)    # fast: far
         self.assertAlmostEqual(accel_gain(0.44, 0.4, 2.5, 0.08, 0.8), 1.45)
+
+    def test_split_hands(self):
+        from camera import split_hands
+        pointing = fake_hand([True, False, False, False])
+        open_hand = fake_hand([True, True, True, True])
+        self.assertIs(split_hands([open_hand, pointing], None)[0], pointing)
+        self.assertIs(split_hands([pointing, open_hand], None)[0], pointing)
+        # Both pointing: keep the hand nearest to last frame's pointing hand.
+        left = fake_hand([True, False, False, False])
+        right = fake_hand([True, False, False, False])
+        for p in left:
+            p.x -= 0.3
+        self.assertIs(split_hands([right, left], prev_pointer_x=0.2)[0], left)
 
     def test_mapping_is_mirrored_and_clamped(self):
         box = (0.2, 0.15, 0.8, 0.7)
@@ -311,6 +363,46 @@ class CalibratorTests(unittest.TestCase):
         self.assertEqual(c.update((0.3, 0.0), 1.5)[0], "hold still")
         self.assertEqual(c.update((0.3, 0.0), 3.0)[0], "measuring")   # 1.5 s since restart
         self.assertEqual(c.update((0.3, 0.0), 3.6)[0], "done")
+
+
+class ThumbTriggerTests(unittest.TestCase):
+    def test_thumb_up_vs_pressed(self):
+        from camera import thumb_press
+        hand = fake_hand([True, False, False, False])
+        hand[9] = SimpleNamespace(x=0.5, y=0.7)       # middle knuckle: hand size 0.2
+        hand[5] = SimpleNamespace(x=0.48, y=0.7)      # index base
+        hand[4] = SimpleNamespace(x=0.35, y=0.55)     # thumb sticking up and out
+        self.assertGreater(thumb_press(hand), 0.6)
+        hand[4] = SimpleNamespace(x=0.46, y=0.68)     # thumb lowered against the hand
+        self.assertLess(thumb_press(hand), 0.35)
+
+    def test_click_fires_once_per_press(self):
+        from camera import FistGesture
+        trig = FistGesture(close_t=0.35, open_t=0.5, hold_s=0.06)
+        seq = [(0.0, 0.8), (0.03, 0.3), (0.1, 0.3), (0.2, 0.3), (0.3, 0.8), (0.35, 0.3), (0.45, 0.3)]
+        self.assertEqual([trig.update(v, t) for t, v in seq],
+                         [None, None, "fist", None, None, None, "fist"])
+
+
+class FistTests(unittest.TestCase):
+    def test_openness(self):
+        from camera import fist_openness
+        self.assertGreater(fist_openness(fake_hand([True, False, False, False])), 1.1)  # pointing
+        self.assertLess(fist_openness(fake_hand([False, False, False, False])), 0.95)   # fist
+
+    def test_fist_fires_once_after_hold(self):
+        from camera import FistGesture
+        g = FistGesture(hold_s=0.2)
+        events = [g.update(o, t) for t, o in [(0.0, 1.5), (0.1, 0.7), (0.2, 0.7),
+                                               (0.35, 0.7), (0.6, 0.7), (0.7, 1.5),
+                                               (0.8, 0.7), (1.05, 0.7)]]
+        self.assertEqual(events, [None, None, None, "fist", None, None, None, "fist"])
+
+    def test_flicker_is_not_a_fist(self):
+        from camera import FistGesture
+        g = FistGesture(hold_s=0.2)
+        self.assertEqual([g.update(o, t) for t, o in [(0.0, 0.7), (0.1, 1.5), (0.2, 0.7)]],
+                         [None, None, None])
 
 
 class PinchTests(unittest.TestCase):
@@ -353,6 +445,19 @@ class PinchTests(unittest.TestCase):
                                   (0.5, 1.0, 0.5),                     # still waiting
                                   (1.0, 1.0, 0.5), (1.1, 1.0, 0.5)])
         self.assertEqual([e for e, _ in out], [None, None, None, "tap", None])
+
+    def test_click_on_press_is_fast_and_once(self):
+        g = PinchGesture(tap_on_press=True, double_window_s=0.0, min_s=0.12)
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.05, 0.1, 0.5),   # flicker zone
+                                  (0.15, 0.1, 0.5),                    # real pinch: click now
+                                  (0.3, 0.1, 0.5), (0.4, 1.0, 0.5),    # release: no 2nd click
+                                  (0.5, 1.0, 0.5)])
+        self.assertEqual([e for e, _ in out], [None, None, "tap", None, None, None])
+
+    def test_click_on_press_ignores_flicker(self):
+        g = PinchGesture(tap_on_press=True, min_s=0.12)
+        out = self.run_frames(g, [(0.0, 0.1, 0.5), (0.05, 1.0, 0.5), (0.5, 1.0, 0.5)])
+        self.assertTrue(all(e is None for e, _ in out))
 
     def test_slow_natural_double_pinch(self):
         # Pinches of ~0.45 s with a 0.3 s gap (what the camera log showed).

@@ -75,7 +75,22 @@ PINCH_CLOSED = 0.25                # fingertip gap / hand size that counts as pi
 PINCH_OPEN = 0.40                  # ...and as open again (hysteresis)
 PINCH_HOLD_S = 0.6                 # hold this long to grab (scroll); any shorter pinch is a click
 PINCH_MIN_S = 0.12                 # shorter "pinches" are tracking flicker, ignored
-PINCH_DOUBLE_GAP_S = 0.6           # 2nd pinch must start within this of the 1st ending
+PINCH_CLICK_ON_PRESS = False       # pinch is for scrolling only; the thumb trigger clicks
+# Click = thumb trigger ("finger gun"): index pointing, thumb up; lower the
+# thumb against the side of the hand to click. Value = thumb tip distance to
+# the index/middle finger base, over hand size: ~0.6+ thumb up, ~0.3 pressed.
+CLICK_GESTURE = "thumb"            # "thumb" (finger gun) or "pinch"
+THUMB_PRESSED = 0.35               # thumb this close to the hand = click
+THUMB_RELEASED = 0.50              # ...and lifted again (re-arms the next click)
+THUMB_HOLD_S = 0.06                # very short: clicks feel instant
+TWO_HANDS = False                  # one hand points, the other clicks (off: confusing)
+PINCH_DOUBLE_GAP_S = 0.0           # 0 = no double pinch (Enter is a fist), so clicks are instant
+# Fist = Enter. "Openness" = how far the most-extended fingertip is from the
+# wrist, relative to its middle joint: ~1.5 pointing, under 1 in a fist.
+FIST_CLOSED = 0.88                 # fist reads ~0.70-0.85, a pinch ~0.95-1.03 (measured)
+FIST_OPEN = 1.00                   # ...and opened again (hysteresis)
+FIST_HOLD_S = 0.2                  # hold the fist this long (filters flicker)
+FIST_PRESSES_ENTER = False         # off: the thumb click does the job; a fist is only kept from counting as a pinch
 HAND_CALIBRATE_EVERY_START = True  # the camera angle changes when the lid moves
 HAND_SCROLL_GAIN = 40              # lines scrolled for a hand move of the full camera height (lower = slower)
 # One finger up (index only) = the pointer follows the fingertip. This part
@@ -86,9 +101,14 @@ HAND_POINTER_START_S = 0.15        # finger must be up this long before taking o
 # Trackpad-style finger pointer: moves by how far the finger moves, faster
 # movement = bigger jumps. Slow = precise (small icons), fast = cross the screen.
 # Lower the finger, move the hand back and raise it again to "lift the mouse".
+HAND_STILL_PX = 5                  # pointer ignores wobble smaller than this (pixels)
+HAND_FILTER_BETA = 0.06            # higher = less lag on fast moves (0.004 = smooth but laggy)
+HAND_SMOOTHING_FACTOR = 2.0        # hand pointer smoothing x profile (lower = steadier but laggier)
+HAND_MIN_BOX = (0.35, 0.30)        # smallest camera area mapped to the screen (less wobble)
 HAND_POINTER_RELATIVE = True       # used only until the hand is calibrated
 # Hand calibration ("calibrate hand"; runs by itself the first time): point at
 # a dot in each corner and hold still. Then pointing = absolute, like a laser.
+HAND_CAL_TIMEOUT_S = 0             # 0 = calibration is required every start (no skipping)
 HAND_CAL_MARGIN = 0.06             # dots sit this far in from the screen edges
 HAND_CAL_SETTLE_S = 1.0            # time to move to the dot before measuring
 HAND_CAL_HOLD_S = 1.0              # hold still this long

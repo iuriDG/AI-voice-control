@@ -9,10 +9,13 @@ Webcam control: no special hardware, just the laptop's camera.
 - Head scrolling ("scroll mode"): tilt the head down or up to scroll, like
   a joystick. Small movements inside a dead zone are ignored; tilting
   further scrolls faster.
-- One finger up (index only): the pointer follows the fingertip.
-- Hand gestures: pinch thumb and index finger and hold to grab: the
-  pointer locks and moving the hand up/down scrolls. Two quick pinches
-  press Enter. A single quick pinch does nothing.
+- One finger up (index only): the pointer follows the hand.
+- Two hands: the one with a finger up points, the other one pinches
+  (click / hold to scroll) or makes a fist (Enter), so the pointing hand
+  never has to move to click.
+- Hand gestures: "finger gun" (index pointing, thumb up) moves the pointer;
+  lower the thumb against the hand to click. Pinch and hold to grab: the
+  pointer locks and moving the hand up/down scrolls.
 - Double blink = click (or "select" in switch scanning).
   Long blink (eyes shut ~2 s) = freeze / unfreeze the pointer, so the user
   can read or rest without the cursor wandering.
@@ -41,6 +44,9 @@ R_EYE_OUTER, R_EYE_INNER, R_EYE_TOP, R_EYE_BOTTOM, R_IRIS = 33, 133, 159, 145, 4
 L_EYE_OUTER, L_EYE_INNER, L_EYE_TOP, L_EYE_BOTTOM, L_IRIS = 263, 362, 386, 374, 473
 # MediaPipe hand landmark indices.
 WRIST, THUMB_TIP, INDEX_TIP, MIDDLE_KNUCKLE = 0, 4, 8, 9
+# The pointer follows the index knuckle: tracked much more steadily than the
+# fingertip, and it stays put when the finger curls for a pinch or a fist.
+POINTER_ANCHOR = 5
 # (tip, middle joint) for index, middle, ring and little finger.
 FINGERS = [(8, 6), (12, 10), (16, 14), (20, 18)]
 
@@ -197,15 +203,108 @@ def pinch_ratio(hand) -> float:
 def finger_up(hand, tip: int, joint: int) -> bool:
     """A finger is up when its tip is further from the wrist than its middle
     joint. Works at any hand angle."""
-    w = (hand[WRIST].x, hand[WRIST].y)
-    return (math.dist(w, (hand[tip].x, hand[tip].y))
-            > 1.15 * math.dist(w, (hand[joint].x, hand[joint].y)))
+    # 3D: a finger pointing at the camera looks short in the picture but
+    # MediaPipe's depth estimate still shows it sticking out.
+    def p(i):
+        return (hand[i].x, hand[i].y, getattr(hand[i], "z", 0.0))
+    w = p(WRIST)
+    return math.dist(w, p(tip)) > 1.1 * math.dist(w, p(joint))
 
 
 def one_finger_up(hand) -> bool:
     """Index finger up, the other three folded (the thumb is ignored)."""
     index, *others = [finger_up(hand, tip, joint) for tip, joint in FINGERS]
     return index and not any(others)
+
+
+def fist_openness(hand) -> float:
+    """How open the hand is: the most extended finger's tip-to-wrist distance
+    over its middle-joint-to-wrist distance. ~1.5 with a finger up, under 1
+    when every finger is curled into a fist. 3D, so pointing at the camera works."""
+    def p(i):
+        return (hand[i].x, hand[i].y, getattr(hand[i], "z", 0.0))
+    w = p(WRIST)
+    return max(math.dist(w, p(tip)) / (math.dist(w, p(joint)) or 1e-6)
+               for tip, joint in FINGERS)
+
+
+def thumb_press(hand) -> float:
+    """How close the thumb tip is to the base of the index / middle finger,
+    over hand size. Thumb sticking up (finger gun): ~0.6 or more. Thumb
+    lowered against the side of the hand: ~0.3."""
+    def p(i):
+        return (hand[i].x, hand[i].y, getattr(hand[i], "z", 0.0))
+    size = math.dist(p(WRIST), p(MIDDLE_KNUCKLE)) or 1e-6
+    tip = p(THUMB_TIP)
+    return min(math.dist(tip, p(i)) for i in (5, 6, 9, 10)) / size
+
+
+class FistGesture:
+    """Closing the hand into a fist fires "fist" once (after a short hold, so
+    tracking flicker doesn't count). Open the hand again to re-arm."""
+
+    def __init__(self, close_t=0.95, open_t=1.10, hold_s=0.2):
+        self.close_t, self.open_t, self.hold_s = close_t, open_t, hold_s
+        self.closed = False      # openness is in fist range right now
+        self.closing = False     # fingers curling (pointer should hold still)
+        self._since: Optional[float] = None
+        self._fired = False
+
+    def update(self, openness: Optional[float], t: float) -> Optional[str]:
+        if openness is None:
+            self.closed = self.closing = False
+            self._since, self._fired = None, False
+            return None
+        self.closing = openness < self.open_t
+        if openness <= self.close_t:
+            self.closed = True
+            if self._since is None:
+                self._since = t
+            if not self._fired and t - self._since >= self.hold_s:
+                self._fired = True
+                return "fist"
+        elif openness >= self.open_t:
+            self.closed = False
+            self._since, self._fired = None, False
+        return None
+
+
+def split_hands(hands, prev_pointer_x: Optional[float]):
+    """Two hands in view -> (pointing hand, clicking hand). The pointing hand
+    is the one with one finger up; if that's unclear (both or neither), it's
+    the one closest to where the pointing hand was last frame."""
+    a, b = hands[0], hands[1]
+    up_a, up_b = one_finger_up(a), one_finger_up(b)
+    if up_a != up_b:
+        return (a, b) if up_a else (b, a)
+    if prev_pointer_x is not None:
+        da = abs(a[POINTER_ANCHOR].x - prev_pointer_x)
+        db = abs(b[POINTER_ANCHOR].x - prev_pointer_x)
+        return (a, b) if da <= db else (b, a)
+    return a, b
+
+
+def deadband(prev, new, radius: float):
+    """Pointer stability: moves inside `radius` px of the last position are
+    tracker wobble and ignored; beyond it the pointer follows, minus the
+    radius, so it doesn't jump when movement starts."""
+    if prev is None:
+        return new
+    dx, dy = new[0] - prev[0], new[1] - prev[1]
+    d = math.hypot(dx, dy)
+    if d <= radius:
+        return prev
+    k = (d - radius) / d
+    return prev[0] + dx * k, prev[1] + dy * k
+
+
+def ensure_min_box(box, min_w: float, min_h: float):
+    """A tiny calibrated area magnifies tracker wobble; grow it around its
+    centre to at least min_w x min_h (fractions of the camera picture)."""
+    left, top, right, bottom = box
+    cx, cy = (left + right) / 2, (top + bottom) / 2
+    w, h = max(right - left, min_w), max(bottom - top, min_h)
+    return [cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2]
 
 
 def hand_to_screen(x: float, y: float, box, screen_w: int, screen_h: int) -> tuple[int, int]:
@@ -287,6 +386,73 @@ class Calibrator:
 
 CORNERS = ("top left", "top right", "bottom right", "bottom left")
 
+# 9-point calibration: corners, edge middles and centre, in a loop around the
+# screen so the hand moves a short way each time.
+CAL_POINTS = [("top left", 0, 0), ("top", 0.5, 0), ("top right", 1, 0),
+              ("right", 1, 0.5), ("bottom right", 1, 1), ("bottom", 0.5, 1),
+              ("bottom left", 0, 1), ("left", 0, 0.5), ("centre", 0.5, 0.5)]
+
+
+def cal_targets(screen_w: int, screen_h: int, margin: float):
+    """[(name, screen x, screen y, u, v)] for the 9 dots; u, v = 0..1 on screen."""
+    out = []
+    for name, fx, fy in CAL_POINTS:
+        u = margin + fx * (1 - 2 * margin)
+        v = margin + fy * (1 - 2 * margin)
+        out.append((name, u * screen_w, v * screen_h, u, v))
+    return out
+
+
+def _poly_terms(x, y):
+    return [1.0, x, y, x * y, x * x, y * y]
+
+
+def fit_hand_map(points, targets_uv, min_size=(0.35, 0.30), max_error=0.12):
+    """Learn the shape of the user's reach: a curved (2nd-order) mapping from
+    where the hand was (mirrored camera x, y) to where the dot was on screen
+    (u, v, 0..1). Bends with the arm's arc and the lens. Returns a dict to
+    save, or None if the points don't make sense (hand moved, too close)."""
+    import numpy as np
+    pts = np.asarray(points, dtype=float)
+    uv = np.asarray(targets_uv, dtype=float)
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    if (hi - lo)[0] < 0.05 or (hi - lo)[1] < 0.05:
+        return None
+    # A tiny reach magnifies tracker wobble: stretch the points about their
+    # centre to a minimum size (you move a little more, the pointer shakes less).
+    centre = (lo + hi) / 2
+    scale = np.maximum(np.asarray(min_size) / (hi - lo), 1.0)
+    pts = centre + (pts - centre) * scale
+    a = np.array([_poly_terms(x, y) for x, y in pts])
+    cu, *_ = np.linalg.lstsq(a, uv[:, 0], rcond=None)
+    cv, *_ = np.linalg.lstsq(a, uv[:, 1], rcond=None)
+    err = np.sqrt(np.mean((a @ cu - uv[:, 0]) ** 2 + (a @ cv - uv[:, 1]) ** 2))
+    print(f"[cal] 9 points {[(round(float(x), 3), round(float(y), 3)) for x, y in points]}, "
+          f"fit error {err:.3f} (max {max_error})", flush=True)
+    if err > max_error:
+        return None  # inconsistent dots: better to redo than to save a bad map
+    lo, hi = pts.min(axis=0), pts.max(axis=0)
+    pad = (hi - lo) * 0.15  # a little room past the dots to reach the screen edge
+    return {"u": [round(c, 6) for c in cu], "v": [round(c, 6) for c in cv],
+            "centre": [round(c, 6) for c in centre], "scale": [round(c, 4) for c in scale],
+            "bounds": [round(v, 4) for v in (*(lo - pad), *(hi + pad))],
+            "error": round(float(err), 4)}
+
+
+def apply_hand_map(m, x: float, y: float, screen_w: int, screen_h: int) -> tuple[int, int]:
+    """Camera position (raw image x, y) -> screen pixels, using fit_hand_map's result."""
+    x = 1 - x  # the image isn't mirrored
+    cx, cy = m["centre"]
+    sx, sy = m["scale"]
+    x, y = cx + (x - cx) * sx, cy + (y - cy) * sy
+    bx0, by0, bx1, by1 = m["bounds"]
+    x, y = min(max(x, bx0), bx1), min(max(y, by0), by1)  # no wild extrapolation
+    t = _poly_terms(x, y)
+    u = sum(c * v for c, v in zip(m["u"], t))
+    v = sum(c * w for c, w in zip(m["v"], t))
+    u, v = min(max(u, 0.0), 1.0), min(max(v, 0.0), 1.0)
+    return int(u * (screen_w - 1)), int(v * (screen_h - 1))
+
 
 def corner_targets(screen_w: int, screen_h: int, margin: float):
     """Screen positions of the calibration dots, inset by `margin`."""
@@ -331,17 +497,26 @@ class PinchGesture:
     heights, + = down) since the last frame."""
 
     def __init__(self, close_t=0.25, open_t=0.40, hold_s=0.6,
-                 double_window_s=0.6, min_s=0.12):
+                 double_window_s=0.6, min_s=0.12, tap_on_press=False):
         self.close_t, self.open_t = close_t, open_t
         self.hold_s = hold_s                    # shorter = tap, longer = grab
         self.double_window_s = double_window_s  # gap allowed before the 2nd pinch starts
         self.min_s = min_s
+        # tap_on_press: "tap" fires once the pinch has lasted min_s (fast
+        # clicks, e.g. chess), instead of when the fingers open again.
+        self.tap_on_press = tap_on_press
+        self._tapped = False
         self.pinched = False
         self.grabbing = False
         self._pinched_at = 0.0
         self._last_tap: Optional[float] = None  # when a tap ended, waiting to see if a 2nd follows
         self._second = False                    # this pinch began soon after a tap
         self._last_y: Optional[float] = None
+
+    def cancel(self):
+        """Forget the current pinch (e.g. the hand is becoming a fist)."""
+        self.pinched = self._second = self.grabbing = False
+        self._last_tap = None
 
     def update(self, ratio: Optional[float], y: float, t: float) -> tuple[Optional[str], float]:
         if ratio is None:  # no hand in view
@@ -364,6 +539,7 @@ class PinchGesture:
                 self._pinched_at = t
                 self._last_y = y
                 self._second = self._last_tap is not None
+                self._tapped = False
             return None, 0.0
 
         if ratio >= self.open_t:  # fingers opened
@@ -374,6 +550,8 @@ class PinchGesture:
                 return "release", 0.0
             if t - self._pinched_at < self.min_s:
                 return None, 0.0  # tracking flicker, not a real pinch
+            if self._tapped:
+                return None, 0.0  # already clicked when the pinch began
             if self._second:
                 self._second = False
                 self._last_tap = None
@@ -382,6 +560,10 @@ class PinchGesture:
             return None, 0.0
 
         # Still pinched.
+        if (self.tap_on_press and not self._tapped and not self.grabbing
+                and t - self._pinched_at >= self.min_s):
+            self._tapped = True
+            return "tap", 0.0
         if not self.grabbing:
             if t - self._pinched_at >= self.hold_s:
                 self.grabbing = True
@@ -426,8 +608,12 @@ class CameraInput:
         self._scroll_acc = 0.0     # fractional notches waiting to be scrolled
         self.pinch = PinchGesture(config.PINCH_CLOSED, config.PINCH_OPEN, config.PINCH_HOLD_S,
                                   double_window_s=config.PINCH_DOUBLE_GAP_S,
-                                  min_s=config.PINCH_MIN_S)
+                                  min_s=config.PINCH_MIN_S,
+                                  tap_on_press=config.PINCH_CLICK_ON_PRESS)
         self._hand_scroll_acc = 0.0
+        self.fist = FistGesture(config.FIST_CLOSED, config.FIST_OPEN, config.FIST_HOLD_S)
+        # Same "close, hold briefly, fire once, re-arm on open" logic, for the thumb.
+        self.trigger = FistGesture(config.THUMB_PRESSED, config.THUMB_RELEASED, config.THUMB_HOLD_S)
         self.hand_pointing = False        # one finger up: hand drives the pointer
         self._finger_since = None         # when the finger state last changed
         self._finger_filters = None
@@ -437,6 +623,8 @@ class CameraInput:
                 and self.profile.hand_gestures):
             self.controller.hand_calibration_requested = True
         self._finger_prev = None   # last filtered fingertip (x, y, t), trackpad mode
+        self._two_hands = False    # one hand points, the other clicks
+        self._pointer_x = None     # pointing hand's last x, to keep the roles stable
         self._ptr = None           # where the trackpad mode put the pointer
         self._history = collections.deque(maxlen=30)  # recent (t, x, y) pointer positions
         self._pinch_near = False                     # thumb and finger coming together
@@ -444,6 +632,14 @@ class CameraInput:
         self._tap_target = None
         self._still_until = 0.0
         self._last_t = None
+
+    def _present(self, fb):
+        """Beeps / speech in the background: the camera thread must keep
+        tracking (a beep takes ~0.4 s, which froze the pointer after clicks)."""
+        threading.Thread(target=self.presenter.present, args=(fb,), daemon=True).start()
+
+    def _cue(self, kind):
+        threading.Thread(target=self.presenter.cue, args=(kind,), daemon=True).start()
 
     def start(self):
         # Open the camera here, on the main thread: on macOS the camera
@@ -454,6 +650,7 @@ class CameraInput:
         if self._cap.isOpened():
             self._cap.set(cv2.CAP_PROP_FRAME_WIDTH, config.CAMERA_SIZE[0])
             self._cap.set(cv2.CAP_PROP_FRAME_HEIGHT, config.CAMERA_SIZE[1])
+            self._cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)  # newest frame, not a queued old one
         if not self._cap.isOpened():
             self._cap.release()
             print("No camera access. On a Mac, allow it in System Settings > "
@@ -517,7 +714,7 @@ class CameraInput:
                                  data=cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
                 if hands is not None and self.profile.hand_gestures:
                     found = hands.detect_for_video(image, int(t * 1000)).hand_landmarks
-                    self._on_hand(found[0] if found else None, t)
+                    self._on_hands(found or [], t)
 
                 if not self._face_needed():
                     continue  # hand only: skip face tracking, it halves the frame rate
@@ -542,7 +739,7 @@ class CameraInput:
             self._double_blink()
         elif event == "long":
             self.controller.camera_paused = not self.controller.camera_paused
-            self.presenter.present(Feedback(
+            self._present(Feedback(
                 "Pointer frozen." if self.controller.camera_paused else "Pointer moving."))
 
         mode = self.profile.camera_pointer
@@ -577,7 +774,7 @@ class CameraInput:
 
         if self.profile.dwell_click and self.dwell.update(x, y, t, self.profile.dwell_seconds):
             fb = self.session.run_command(Command("click"), label="Dwell click")
-            self.presenter.present(fb)
+            self._present(fb)
 
     def _face_needed(self) -> bool:
         """Face tracking drives the head/eye pointer and blinks. With both
@@ -592,25 +789,78 @@ class CameraInput:
         return vision.HandLandmarker.create_from_options(vision.HandLandmarkerOptions(
             base_options=BaseOptions(model_asset_path=config.HAND_MODEL_PATH),
             running_mode=vision.RunningMode.VIDEO,
-            num_hands=1,
+            num_hands=2 if config.TWO_HANDS else 1,
         ))
 
-    def _on_hand(self, hand, t):
-        if self._hand_calibrating(hand, t):
+    def _on_hands(self, found, t):
+        if len(found) >= 2:
+            pointer, clicker = split_hands(found, self._pointer_x)
+            self._pointer_x = pointer[POINTER_ANCHOR].x
+            if not self._two_hands:
+                self._two_hands = True
+                self.ui.set(camera="Hands: one points, the other clicks")
+            self._on_hand(clicker, t, pointer_hand=pointer)
+        else:
+            hand = found[0] if found else None
+            if self._two_hands:
+                self._two_hands = False
+                self._pinch_near = False
+            self._pointer_x = hand[POINTER_ANCHOR].x if hand is not None else None
+            self._on_hand(hand, t)
+
+    def _on_hand(self, hand, t, pointer_hand=None):
+        """Gestures come from `hand`. The pointer follows `pointer_hand` when
+        a second hand is pointing, otherwise `hand` itself."""
+        two_hands = pointer_hand is not None
+        pointer_hand = pointer_hand if two_hands else hand
+        if self._hand_calibrating(pointer_hand, t):
             return
         was_pinched = self.pinch.pinched
         ratio = pinch_ratio(hand) if hand is not None else None
-        if hand is None:
+        openness = fist_openness(hand) if hand is not None else None
+        self._last_open = openness
+        fist_event = self.fist.update(openness, t)
+        if self.fist.closed:
+            self._no_pinch_until = t + 0.5  # opening the fist isn't a pinch either
+        if self.fist.closed or t < getattr(self, "_no_pinch_until", 0.0):
+            # A fist also brings thumb and finger together: that's not a pinch.
+            if self.pinch.grabbing:
+                self.ui.set(camera="Hand: released")
+            self.pinch.cancel()
+            event, dy = None, 0.0
+        elif hand is None:
             event, dy = self.pinch.update(None, 0.0, t)
         else:
             event, dy = self.pinch.update(ratio, hand[MIDDLE_KNUCKLE].y, t)
+        if fist_event == "fist" and config.FIST_PRESSES_ENTER:
+            print(f"[hand] fist -> pressing Enter (openness {openness:.2f})", flush=True)
+            self._present(
+                self.session.run_command(Command("key", "enter"), label="Fist"))
+        # Thumb trigger: only while the index is pointing and the hand isn't
+        # curling into a fist (lowering the thumb is part of making a fist too),
+        # and not while pinching.
+        press = None
+        if hand is not None:
+            press = thumb_press(hand)
+            if (not one_finger_up(hand) or self.fist.closing
+                    or (ratio is not None and ratio < self.pinch.open_t)):
+                press = max(press, config.THUMB_RELEASED)  # treat as thumb up
+        trigger_event = self.trigger.update(press, t)
+        self._last_press = press
+        if config.CLICK_GESTURE == "thumb" and trigger_event == "fist":
+            print(f"[hand] thumb -> click (press {press:.2f})", flush=True)
+            self._present(self.session.run_command(Command("click"), label="Thumb"))
+
         if config.HAND_DEBUG:
             self._debug_hand(ratio, t, was_pinched, event)
 
         # Fingers closing in for a pinch move the fingertip (and the pointer
         # with it). Freeze as soon as they approach, and undo the last moment
         # of movement, so the click lands where the user was pointing.
-        near = ratio is not None and (ratio < self.pinch.open_t or self.pinch.pinched)
+        near = (not two_hands  # the pointing hand doesn't move when the other clicks
+                and ratio is not None and (ratio < self.pinch.open_t or self.pinch.pinched
+                                           or self.fist.closing    # curling into a fist
+                                           or self.trigger.closing))  # thumb going down
         if near and not self._pinch_near:
             self._approach_t = t
         if self._pinch_near and not near:
@@ -623,21 +873,29 @@ class CameraInput:
         if event == "grab":
             self._hand_scroll_acc = 0.0
             self.ui.set(camera="Hand: grabbed. Move up or down to scroll")
-            self.presenter.cue("tick")
+            self._cue("tick")
         elif event == "release":
             self.ui.set(camera="Hand: released")
+        elif event == "tap" and config.CLICK_GESTURE == "thumb":
+            pass  # pinch is only for scrolling; the thumb trigger clicks
         elif event == "tap":
-            print("[hand] pinch -> click", flush=True)
+            print("[hand] pinch -> click" + (" (other hand)" if two_hands else ""), flush=True)
+            if two_hands:
+                self._tap_target = None  # click right where the pointer is
+            elif self.pinch.tap_on_press:
+                # Mid-pinch: click where the pointer was before the fingers moved.
+                self._tap_target = self._position_at(
+                    self._approach_t - config.HAND_POINTER_REWIND_S)
             if self._tap_target is not None:
                 self.controller.move_to(*self._tap_target)
             fb = self.session.run_command(Command("click"), label="Pinch")
-            self.presenter.present(fb)
+            self._present(fb)
         elif event == "double":
             print("[hand] double pinch -> pressing Enter", flush=True)
             fb = self.session.run_command(Command("key", "enter"), label="Double pinch")
-            self.presenter.present(fb)
+            self._present(fb)
 
-        self._finger_pointer(hand, t)
+        self._finger_pointer(pointer_hand, t)
 
         if self.pinch.grabbing and dy:
             sign = -1 if config.HAND_SCROLL_NATURAL else 1
@@ -671,9 +929,11 @@ class CameraInput:
         d["frames"] += 1
         if ratio is not None:
             d["min"] = min(d["min"], ratio)
+        if hand_open := getattr(self, "_last_open", None):
+            self._dbg_open = hand_open
         if self.pinch.pinched and not was_pinched:
             d["closed_at"] = t
-            print(f"[hand] pinch closed  (gap {ratio:.2f})", flush=True)
+            print(f"[hand] pinch closed  (gap {ratio:.2f}, openness {self._last_open:.2f})", flush=True)
         elif was_pinched and not self.pinch.pinched:
             print(f"[hand] pinch opened after {t - d['closed_at']:.2f}s", flush=True)
         if event:
@@ -681,7 +941,11 @@ class CameraInput:
         if t - d["since"] >= 3:
             fps = d["frames"] / (t - d["since"])
             seen = f"smallest gap {d['min']:.2f}" if d["min"] < 9 else "no hand seen"
-            print(f"[hand] {fps:.0f} fps, {seen} (pinch needs <= {self.pinch.close_t})", flush=True)
+            print(f"[hand] {fps:.0f} fps, {seen} (pinch needs <= {self.pinch.close_t}), "
+                  f"openness {getattr(self, '_dbg_open', 0):.2f} (fist <= {self.fist.close_t}), "
+                  f"thumb {getattr(self, '_last_press', None) or 0:.2f} "
+                  f"(click <= {self.trigger.close_t})",
+                  flush=True)
             d.update(since=t, frames=0, min=9.0)
 
     # ---- hand calibration: point at four corner dots ----------------------
@@ -695,27 +959,46 @@ class CameraInput:
             if not due:
                 return False
             self.controller.hand_calibration_requested = False
-            self._hand_cal = {"i": 0, "points": [], "cal": None}
-            self.presenter.present(Feedback(
+            self._hand_cal = {"i": 0, "points": [], "cal": None, "started": t}
+            self._present(Feedback(
                 "Let's set up your hand. Point your finger at each dot and hold still until the beep."))
             self._show_corner()
 
         cal = self._hand_cal
+        if config.HAND_DEBUG and t - cal.get("dbg_t", 0) >= 2:
+            cal["dbg_t"] = t
+            if hand is None:
+                seen = "no hand seen"
+            else:
+                ups = [finger_up(hand, tip, joint) for tip, joint in FINGERS]
+                seen = ("one finger up, OK" if one_finger_up(hand) else
+                        "hand seen, fingers up (index, middle, ring, little): "
+                        + ", ".join("up" if u else "down" for u in ups))
+            print(f"[cal] dot {cal['i'] + 1}: {seen}", flush=True)
+        if (config.HAND_CAL_TIMEOUT_S and self.profile.hand_box is not None
+                and t - cal.get("started", t) > config.HAND_CAL_TIMEOUT_S):
+            # Don't hold gestures hostage: keep last time's calibration.
+            self._hand_cal = None
+            self.ui.set(target=None, camera="Hand: ready (saved setup)")
+            print("Hand calibration skipped; using the saved one.", flush=True)
+            self._present(Feedback(
+                "I'll use your saved hand setup. Say calibrate hand to redo it."))
+            return False
         if hand is None or not one_finger_up(hand):
             cal["cal"].reset()  # wait for one finger up
             self._corner_text("raise one finger and point at the dot")
             return True
         status, left, center = cal["cal"].update(
-            (1 - hand[INDEX_TIP].x, hand[INDEX_TIP].y), t)
+            (1 - hand[POINTER_ANCHOR].x, hand[POINTER_ANCHOR].y), t)
         if status == "countdown":
             self._corner_text("point at the dot…")
         elif status in ("measuring", "hold still"):
             self._corner_text("hold still…")
         elif status == "done":
             cal["points"].append(center)
-            self.presenter.cue("tick")
+            self._cue("tick")
             cal["i"] += 1
-            if cal["i"] < len(CORNERS):
+            if cal["i"] < len(CAL_POINTS):
                 self._show_corner()
             else:
                 self._finish_hand_calibration()
@@ -725,11 +1008,11 @@ class CameraInput:
         cal = self._hand_cal
         cal["cal"] = Calibrator(config.HAND_CAL_SETTLE_S, config.HAND_CAL_HOLD_S,
                                 config.HAND_CAL_STILL)
-        x, y = corner_targets(*self._screen, config.HAND_CAL_MARGIN)[cal["i"]]
-        self._corner_label = f"{cal['i'] + 1} of 4"
+        name, x, y, _, _ = cal_targets(*self._screen, config.HAND_CAL_MARGIN)[cal["i"]]
+        self._corner_label = f"{cal['i'] + 1} of {len(CAL_POINTS)}"
         self.ui.set(target=(x, y, self._corner_label))
         self._corner_text("point at the dot")
-        print(f"Hand calibration: point at the {CORNERS[cal['i']]} dot.", flush=True)
+        print(f"Hand calibration: point at the {name} dot.", flush=True)
 
     def _corner_text(self, text):
         msg = f"Hand setup {self._corner_label}: {text}"
@@ -738,27 +1021,52 @@ class CameraInput:
             self.ui.set(camera=msg)
 
     def _finish_hand_calibration(self):
-        box = hand_box_from_corners(self._hand_cal["points"], config.HAND_CAL_MARGIN)
+        uv = [(u, v) for _, _, _, u, v in cal_targets(*self._screen, config.HAND_CAL_MARGIN)]
+        points = self._hand_cal["points"]
+        hand_map = fit_hand_map(points, uv, config.HAND_MIN_BOX)
         self.ui.set(target=None)
-        if box is None:
-            print("Hand calibration failed (corners too close); starting again.", flush=True)
-            self.presenter.present(Feedback(
-                "That didn't work, the dots were too close together. Let's try again, "
-                "and reach a bit further for each one.", ok=False))
+        if hand_map is None:
+            # Curved fit too inconsistent: fall back to the simple rectangle
+            # from the four corner dots rather than making the user redo it.
+            corners = [points[i] for i in (0, 2, 4, 6)]  # TL, TR, BR, BL
+            box = hand_box_from_corners(corners, config.HAND_CAL_MARGIN)
+            if box is not None:
+                self._hand_cal = None
+                self.profile.hand_map = None
+                self.profile.hand_box = [round(v, 4) for v in box]
+                self.controller._save()
+                self._finger_filters = None
+                self._finger_prev = None
+                print(f"Hand calibrated (corners only): camera area {self.profile.hand_box}.",
+                      flush=True)
+                self.ui.set(camera="Hand: ready")
+                self._present(Feedback("Done. Point like a finger gun, and lower your thumb to click."))
+                return
+        if hand_map is None:
+            print("Hand calibration failed (dots inconsistent or too close); starting again.",
+                  flush=True)
+            self._present(Feedback(
+                "That didn't quite work. Let's try again: point at each dot, "
+                "and keep your hand still until the beep.", ok=False))
             self._hand_cal = {"i": 0, "points": [], "cal": None}
             self._show_corner()
             return
         self._hand_cal = None
-        self.profile.hand_box = [round(v, 4) for v in box]
+        self.profile.hand_map = hand_map
+        self.profile.hand_box = hand_map["bounds"]
         self.controller._save()
         self._finger_filters = None
         self._finger_prev = None
-        print(f"Hand calibrated: camera area {self.profile.hand_box} = whole screen.", flush=True)
+        print(f"Hand calibrated (9 points, fit error {hand_map['error']:.3f}): "
+              f"camera area {hand_map['bounds']}.", flush=True)
         self.ui.set(camera="Hand: ready")
-        self.presenter.present(Feedback("Done. Raise one finger to move the pointer."))
+        self._present(Feedback("Done. Point like a finger gun, and lower your thumb to click."))
 
     def _pointer_held(self, t) -> bool:
-        """True while a pinch is happening, so nothing moves the pointer."""
+        """True while a pinch is happening, so nothing moves the pointer.
+        (Never with two hands: the pointing hand isn't the one clicking.)"""
+        if self._two_hands:
+            return False
         return self._pinch_near or t < self._still_until
 
     def _position_at(self, when):
@@ -802,25 +1110,36 @@ class CameraInput:
             self._finger_trackpad(hand, t)
             return
         # Calibrated: where you point is where the pointer goes.
-        box = self.profile.hand_box or config.HAND_POINTER_BOX
-        x, y = hand_to_screen(hand[INDEX_TIP].x, hand[INDEX_TIP].y, box, *self._screen)
+        anchor = hand[POINTER_ANCHOR]
+        if self.profile.hand_map:
+            x, y = apply_hand_map(self.profile.hand_map, anchor.x, anchor.y, *self._screen)
+        else:
+            box = ensure_min_box(self.profile.hand_box or config.HAND_POINTER_BOX,
+                                 *config.HAND_MIN_BOX)
+            x, y = hand_to_screen(anchor.x, anchor.y, box, *self._screen)
         if self._finger_filters is None:
-            cutoff = self.profile.filter_cutoff()
-            self._finger_filters = (OneEuroFilter(cutoff), OneEuroFilter(cutoff))
+            cutoff = self.profile.filter_cutoff() * config.HAND_SMOOTHING_FACTOR
+            beta = config.HAND_FILTER_BETA
+            self._finger_filters = (OneEuroFilter(cutoff, beta), OneEuroFilter(cutoff, beta))
         x, y = self._finger_filters[0](x, t), self._finger_filters[1](y, t)
+        # Holding still: ignore the tracker's last few pixels of wobble.
+        last = self._history[-1][1:] if self._history else None
+        x, y = deadband(last, (x, y), config.HAND_STILL_PX)
+        if last is not None and (int(x), int(y)) == last:
+            return
         self._moved(x, y, t)
 
         if self.profile.dwell_click and self.dwell.update(x, y, t, self.profile.dwell_seconds):
             fb = self.session.run_command(Command("click"), label="Dwell click")
-            self.presenter.present(fb)
+            self._present(fb)
 
     def _finger_trackpad(self, hand, t):
         if self._finger_filters is None:
             cutoff = self.profile.filter_cutoff()
             self._finger_filters = (OneEuroFilter(cutoff), OneEuroFilter(cutoff))
         # Filter in "per-mille of the image" units so the filter's tuning applies.
-        fx = self._finger_filters[0]((1 - hand[INDEX_TIP].x) * 1000, t) / 1000
-        fy = self._finger_filters[1](hand[INDEX_TIP].y * 1000, t) / 1000
+        fx = self._finger_filters[0]((1 - hand[POINTER_ANCHOR].x) * 1000, t) / 1000
+        fy = self._finger_filters[1](hand[POINTER_ANCHOR].y * 1000, t) / 1000
         if self._finger_prev is None:
             self._finger_prev = (fx, fy, t)
             self._ptr = self.controller.position()
@@ -842,7 +1161,7 @@ class CameraInput:
         self._moved(x, y, t)
         if self.profile.dwell_click and self.dwell.update(x, y, t, self.profile.dwell_seconds):
             fb = self.session.run_command(Command("click"), label="Dwell click")
-            self.presenter.present(fb)
+            self._present(fb)
 
     def _head_scroll(self, feature, t):
         dt = min(t - self._last_t, 0.2) if self._last_t else 0.0
@@ -871,7 +1190,7 @@ class CameraInput:
             self._cal_status = None
             self.ui.set(camera=f"Camera: {self.profile.camera_pointer} pointer ready")
             print("Calibrated. Pointer ready.", flush=True)
-            self.presenter.cue("ok")
+            self._cue("ok")
             return
         text = {"countdown": f"Get ready: look at the middle of the screen in {math.ceil(left)}…",
                 "measuring": f"Hold still, looking at the middle… {math.ceil(left)}",
@@ -888,4 +1207,4 @@ class CameraInput:
             self.scanner.press()
         elif action in ("click", "switch"):
             fb = self.session.run_command(Command("click"), label="Double blink")
-            self.presenter.present(fb)
+            self._present(fb)

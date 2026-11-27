@@ -19,6 +19,7 @@ import queue
 import tkinter as tk
 
 import config
+import focus
 
 FLASH_COLOURS = {"ok": "#30D158", "error": "#FF453A", "awake": config.DASHBOARD_ACCENT,
                  "sleep": "#8E8E93", "tick": config.DASHBOARD_BG}
@@ -29,6 +30,7 @@ TRANSPARENT = "#FF00FE"  # colour Windows treats as see-through in the grid over
 class Dashboard:
     def __init__(self):
         self._q: queue.Queue = queue.Queue()
+        focus.remember()  # the app the user is in, before our window appears
         self.root = tk.Tk()
         self.root.title("Voice control")
         # A normal window (title bar with close / minimise), kept on top so
@@ -70,7 +72,9 @@ class Dashboard:
 
         self.grid_win = None
         self.target_win = None
+        focus.set_main_thread_runner(lambda fn: self._q.put({"call": fn}))
         self.root.after(100, self._poll)
+        self.root.after(400, focus.give_back)  # don't keep focus at start-up
 
     # ---- API (any thread) -----------------------------------------------
 
@@ -90,14 +94,20 @@ class Dashboard:
     # ---- Tk thread -------------------------------------------------------
 
     def _poll(self):
+        focus.remember()
+        shown = False
         while not self._q.empty():
             fields = self._q.get_nowait()
+            if "call" in fields:
+                fields["call"]()
+                continue
             if fields.get("quit"):
                 self.root.destroy()
                 return
             for name in ("status", "heard", "reply", "settings", "camera"):
                 if name in fields:
                     getattr(self, name).config(text=fields[name])
+            shown = shown or any(k in fields for k in ("visible", "grid", "target", "scan"))
             if "visible" in fields:
                 if fields["visible"]:
                     self.root.deiconify()  # also restores it when minimised
@@ -112,6 +122,10 @@ class Dashboard:
                 self._show_grid(fields["grid"])
             if "target" in fields:
                 self._show_target(fields["target"])
+        if shown:
+            # Showing a window makes us the active app on macOS: hand focus
+            # straight back so keys still go to the user's app.
+            self.root.after(30, focus.give_back)
         self.root.after(50, self._poll)
 
     def _flash(self, kind):

@@ -97,11 +97,10 @@ It also understands other languages: set `"language"` in profile.json
 | **double blink** | Click (or "select" in switch scanning: say "blink switch") |
 | **close eyes ~2 seconds** | Freeze / unfreeze the pointer, to read or rest |
 | hold still (after "dwell on") | Dwell click |
-| first run / "calibrate hand" | Point at a dot in each corner and hold still: your reach becomes the screen |
+| start-up / "calibrate hand" | Point at 9 dots (corners, edges, centre) and hold still at each: the app learns the shape of your reach |
+| **finger gun** (index pointing, thumb up) | Moves the pointer; **lower your thumb** against your hand to click |
 | **one finger up** (index only) | Moves the pointer like a trackpad: slow = precise, fast = far. Lower the finger to reposition your hand |
 | **pinch** thumb + index finger **and hold** | Locks the pointer; move your hand up/down to scroll |
-| **pinch once** | Click where the pointer is (the pointer holds still while you pinch) |
-| **pinch twice** quickly | Press Enter |
 
 The camera follows your **hand** by default. The head/eye pointer and
 blinks are off; turn them on with "head mode" / "eye mode" / "blink click"
